@@ -10,7 +10,9 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from .sampler import EFFORT_THINK_MULTIPLIER
+from .sampler import EFFORT_THINK_MULTIPLIER, PlannedToolCall, StructuredOutputSpec
+from .schema_gen import generate_tool_arguments
+from .vocab import Vocab
 
 ThinkFormat = Literal["separate", "inline"]
 
@@ -49,6 +51,8 @@ _TEXT_CONTAINER_KEYS = (
     "thinking",
     "criteria",
     "questions",
+    "output",
+    "arguments",
 )
 
 
@@ -60,6 +64,21 @@ class ServerSettings:
     default_max_tokens: int = 65536
     tps: float = 60.0
     think_format: ThinkFormat = "separate"
+    tool_call_base_prob: float = 0.85
+    tool_call_decay: float = 0.55
+
+
+@dataclass(frozen=True)
+class ToolDef:
+    name: str
+    schema: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class ToolChoiceSpec:
+    mode: Literal["auto", "none", "required"] = "auto"
+    allowed_names: tuple[str, ...] = ()
+    allow_parallel: bool = True
 
 
 def new_id(prefix: str) -> str:
@@ -123,6 +142,66 @@ def extract_text(value: Any) -> str:
     return ""
 
 
+def tool_call_probability(prior_tool_turns: int, base_prob: float = 0.85, decay: float = 0.55) -> float:
+    """Decaying probability of invoking tools on turn `prior_tool_turns` (0-indexed).
+
+    Encourages multi-turn agent tool loops (~1.5–2 turns on average) while guaranteeing termination.
+    """
+    r = max(0, prior_tool_turns)
+    return max(0.0, min(1.0, base_prob * (decay ** r)))
+
+
+def plan_tool_calls(
+    *,
+    tools: list[ToolDef],
+    choice: ToolChoiceSpec,
+    prior_tool_turns: int,
+    vocab: Vocab,
+    settings: ServerSettings,
+    id_prefix: str = "call",
+    seed: int | None = None,
+) -> tuple[PlannedToolCall, ...]:
+    """Decide whether to emit tool calls this turn and generate schema-valid random JSON arguments."""
+    if not tools or choice.mode == "none":
+        return ()
+
+    candidates = (
+        [t for t in tools if t.name in choice.allowed_names]
+        if choice.allowed_names
+        else list(tools)
+    )
+    if not candidates:
+        return ()
+
+    rng = random.Random(f"tool:{seed}:{prior_tool_turns}") if seed is not None else random.Random()
+    if choice.mode == "auto":
+        prob = tool_call_probability(
+            prior_tool_turns,
+            base_prob=settings.tool_call_base_prob,
+            decay=settings.tool_call_decay,
+        )
+        if rng.random() >= prob:
+            return ()
+
+    # Choose 1 tool most of the time; occasionally emit 2–3 parallel calls when allowed
+    call_count = 1
+    if choice.allow_parallel and len(candidates) > 1 and rng.random() < 0.25:
+        call_count = min(len(candidates), rng.randint(2, 3))
+
+    chosen_tools = [rng.choice(candidates) for _ in range(call_count)]
+    planned: list[PlannedToolCall] = []
+    for tool in chosen_tools:
+        args = generate_tool_arguments(tool.schema, vocab, rng)
+        planned.append(
+            PlannedToolCall(
+                call_id=new_id(id_prefix),
+                name=tool.name,
+                arguments=args,
+            )
+        )
+    return tuple(planned)
+
+
 def _resolve_thinking_signals(body: dict[str, Any]) -> tuple[bool | None, str | None, int | None]:
     """Normalize thinking flags, effort tier, and token budget across all three vendor schemas."""
     explicit: bool | None = None
@@ -144,7 +223,6 @@ def _resolve_thinking_signals(body: dict[str, Any]) -> tuple[bool | None, str | 
             explicit = True
         elif t_type == "disabled":
             explicit = False
-        # "adaptive" intentionally leaves explicit=None unless effort is set
         raw_budget = parse_optional_int(thinking_val.get("budget_tokens"))
         if raw_budget is not None and raw_budget > 0:
             budget = raw_budget
@@ -210,7 +288,6 @@ def resolve_thinking(
     if effort in EFFORT_THINK_MULTIPLIER:
         think_scale = settings.default_think_scale * EFFORT_THINK_MULTIPLIER[effort]
     elif budget is not None:
-        # Mean Rayleigh length is ~0.89 * scale, so scale = budget / 0.89 centers around budget
         think_scale = max(1.0, budget / 0.89)
     else:
         think_scale = settings.default_think_scale

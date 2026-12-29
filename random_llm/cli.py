@@ -55,6 +55,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Chat Completions thinking output: 'separate' uses reasoning_content, "
         "'inline' embeds <think>...</think> in content (default: separate)",
     )
+    parser.add_argument(
+        "--tool-prob",
+        type=float,
+        default=0.85,
+        help="Initial probability of emitting tool calls on turn 0 when tools are provided (default: 0.85)",
+    )
+    parser.add_argument(
+        "--tool-decay",
+        type=float,
+        default=0.55,
+        help="Per-turn multiplicative decay for tool call probability: p(r) = tool_prob * tool_decay^r (default: 0.55)",
+    )
     return parser
 
 
@@ -67,6 +79,8 @@ def main(argv: list[str] | None = None) -> None:
         default_max_tokens=args.max_tokens,
         tps=args.tps,
         think_format=args.think_format,
+        tool_call_base_prob=args.tool_prob,
+        tool_call_decay=args.tool_decay,
     )
     vocab = load_vocab(settings.vocab_spec)
     flash_tps = settings.tps * FLASH_TPS_MULTIPLIER if settings.tps > 0 else 0.0

@@ -13,22 +13,118 @@ from .common import (
     ServerSettings,
     ThinkFormat,
     TokenPacer,
+    ToolChoiceSpec,
+    ToolDef,
     effective_tps,
     extract_text,
     new_id,
     parse_int,
     parse_optional_int,
+    plan_tool_calls,
     resolve_thinking,
     sse_data,
     sse_event,
 )
-from .sampler import EventKind, GenerationEvent, SamplingConfig, generate_stream
+from .sampler import (
+    EventKind,
+    GenerationEvent,
+    SamplingConfig,
+    StructuredOutputSpec,
+    generate_stream,
+)
 from .vocab import Vocab
 
 
 def _resolve_think_format(body: dict[str, Any], default: ThinkFormat) -> ThinkFormat:
     fmt = body.get("think_format")
     return fmt if fmt in ("separate", "inline") else default
+
+
+def _parse_openai_tools(raw_tools: Any) -> list[ToolDef]:
+    if not isinstance(raw_tools, list):
+        return []
+    result: list[ToolDef] = []
+    for item in raw_tools:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "function":
+            fn = item.get("function") if isinstance(item.get("function"), dict) else item
+            name = fn.get("name")
+            if isinstance(name, str) and name:
+                params = fn.get("parameters")
+                result.append(ToolDef(name=name, schema=params if isinstance(params, dict) else None))
+    return result
+
+
+def _parse_openai_tool_choice(body: dict[str, Any]) -> ToolChoiceSpec:
+    raw = body.get("tool_choice")
+    allow_parallel = bool(body.get("parallel_tool_calls", True))
+    if raw is None or raw == "auto":
+        return ToolChoiceSpec(mode="auto", allow_parallel=allow_parallel)
+    if raw == "none":
+        return ToolChoiceSpec(mode="none", allow_parallel=allow_parallel)
+    if raw == "required":
+        return ToolChoiceSpec(mode="required", allow_parallel=allow_parallel)
+    if isinstance(raw, dict):
+        fn = raw.get("function") if isinstance(raw.get("function"), dict) else raw
+        name = fn.get("name")
+        if isinstance(name, str) and name:
+            return ToolChoiceSpec(mode="required", allowed_names=(name,), allow_parallel=False)
+    return ToolChoiceSpec(mode="auto", allow_parallel=allow_parallel)
+
+
+def _count_chat_tool_turns(messages: Any) -> int:
+    if not isinstance(messages, list):
+        return 0
+    assistant_turns = sum(
+        1
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls")
+    )
+    if assistant_turns > 0:
+        return assistant_turns
+    # Fallback: count contiguous blocks of role=="tool" messages
+    turns = 0
+    in_tool_block = False
+    for m in messages:
+        is_tool = isinstance(m, dict) and m.get("role") == "tool"
+        if is_tool and not in_tool_block:
+            turns += 1
+        in_tool_block = is_tool
+    return turns
+
+
+def _count_responses_tool_turns(input_val: Any) -> int:
+    if not isinstance(input_val, list):
+        return 0
+    # Count contiguous groups of function_call_output (or function_call) items
+    def count_runs(target_type: str) -> int:
+        runs = 0
+        in_run = False
+        for item in input_val:
+            matched = isinstance(item, dict) and item.get("type") == target_type
+            if matched and not in_run:
+                runs += 1
+            in_run = matched
+        return runs
+
+    return max(count_runs("function_call_output"), count_runs("function_call"))
+
+
+def _parse_openai_structured_output(fmt: Any) -> StructuredOutputSpec | None:
+    if not isinstance(fmt, dict):
+        return None
+    f_type = str(fmt.get("type", "")).strip().lower()
+    if f_type == "json_object":
+        return StructuredOutputSpec(mode="json_object")
+    if f_type == "json_schema":
+        js = fmt.get("json_schema") if isinstance(fmt.get("json_schema"), dict) else fmt
+        schema = js.get("schema")
+        return StructuredOutputSpec(
+            mode="json_schema",
+            schema=schema if isinstance(schema, dict) else None,
+        )
+    return None
 
 
 def _chat_event_channel(ev: GenerationEvent, think_format: ThinkFormat) -> tuple[str, str] | None:
@@ -82,6 +178,9 @@ def _iter_responses_events(
     instructions: str | None,
     max_output_tokens: int | None,
     reasoning_effort: str | None,
+    raw_tools: list[dict[str, Any]],
+    raw_tool_choice: Any,
+    parallel_tool_calls: bool,
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """Single generator producing the full Responses API SSE lifecycle and final Response object."""
     resp_id = new_id("resp")
@@ -114,10 +213,10 @@ def _iter_responses_events(
             "max_output_tokens": max_output_tokens,
             "model": model,
             "output": output,
-            "parallel_tool_calls": False,
+            "parallel_tool_calls": parallel_tool_calls,
             "reasoning": reasoning_meta,
-            "tool_choice": "none",
-            "tools": [],
+            "tool_choice": raw_tool_choice if raw_tool_choice is not None else ("auto" if raw_tools else "none"),
+            "tools": raw_tools,
             "usage": usage,
         }
 
@@ -132,6 +231,11 @@ def _iter_responses_events(
     msg_id: str | None = None
     msg_index: int = -1
     msg_buf: list[str] = []
+
+    fc_id: str | None = None
+    fc_call_id: str | None = None
+    fc_name: str | None = None
+    fc_index: int = -1
 
     def open_message() -> Iterator[tuple[str, dict[str, Any]]]:
         nonlocal msg_id, msg_index
@@ -214,6 +318,7 @@ def _iter_responses_events(
         yield make_event("response.output_item.done", output_index=msg_index, item=done_item)
         msg_id = None
 
+    emitted_tool_calls = False
     for ev in generate_stream(vocab, config):
         if ev.kind == EventKind.THINK_START:
             rs_id = new_id("rs")
@@ -238,6 +343,46 @@ def _iter_responses_events(
             )
         elif ev.kind == EventKind.THINK_END and rs_id is not None:
             yield from close_reasoning("completed")
+        elif ev.kind == EventKind.TOOL_CALL_START:
+            emitted_tool_calls = True
+            fc_id = new_id("fc")
+            fc_call_id = ev.call_id or new_id("call")
+            fc_name = ev.tool_name or ""
+            fc_index = len(completed_items)
+            item = {
+                "id": fc_id,
+                "call_id": fc_call_id,
+                "type": "function_call",
+                "name": fc_name,
+                "arguments": "",
+                "status": "in_progress",
+            }
+            yield make_event("response.output_item.added", output_index=fc_index, item=item)
+        elif ev.kind == EventKind.TOOL_CALL_DELTA and fc_id is not None:
+            yield make_event(
+                "response.function_call_arguments.delta",
+                item_id=fc_id,
+                output_index=fc_index,
+                delta=ev.text,
+            )
+        elif ev.kind == EventKind.TOOL_CALL_END and fc_id is not None:
+            yield make_event(
+                "response.function_call_arguments.done",
+                item_id=fc_id,
+                output_index=fc_index,
+                arguments=ev.text,
+            )
+            done_item = {
+                "id": fc_id,
+                "call_id": fc_call_id,
+                "type": "function_call",
+                "name": fc_name,
+                "arguments": ev.text,
+                "status": "completed",
+            }
+            completed_items.append(done_item)
+            yield make_event("response.output_item.done", output_index=fc_index, item=done_item)
+            fc_id = None
         elif ev.kind == EventKind.TEXT:
             if msg_id is None:
                 yield from open_message()
@@ -251,14 +396,14 @@ def _iter_responses_events(
                 logprobs=[],
             )
         elif ev.kind == EventKind.DONE:
-            is_complete = ev.finish_reason == "stop"
+            is_complete = ev.finish_reason in ("stop", "tool_calls")
             item_status = "completed" if is_complete else "incomplete"
             ended_inside_thinking = rs_id is not None
 
             if rs_id is not None:
                 yield from close_reasoning(item_status)
 
-            if msg_id is None and not ended_inside_thinking:
+            if msg_id is None and not ended_inside_thinking and not emitted_tool_calls:
                 yield from open_message()
             if msg_id is not None:
                 yield from close_message(item_status)
@@ -292,6 +437,11 @@ def build_openai_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
         seed = parse_optional_int(body.get("seed"))
         think_format = _resolve_think_format(body, cfg.think_format)
 
+        tools = _parse_openai_tools(body.get("tools"))
+        tool_choice = _parse_openai_tool_choice(body)
+        prior_tool_turns = _count_chat_tool_turns(body.get("messages"))
+        structured = _parse_openai_structured_output(body.get("response_format"))
+
         prompt_tokens = vocab.count_tokens(extract_text(body.get("messages")))
         cmpl_id = new_id("chatcmpl")
         created = int(time.time())
@@ -303,19 +453,39 @@ def build_openai_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
             for idx in range(n):
                 choice_seed = (seed + idx) if seed is not None else None
                 enable_thinking, think_scale, eos_scale, _ = resolve_thinking(body, cfg, choice_seed)
+                planned_tools = plan_tool_calls(
+                    tools=tools,
+                    choice=tool_choice,
+                    prior_tool_turns=prior_tool_turns,
+                    vocab=vocab,
+                    settings=cfg,
+                    id_prefix="call",
+                    seed=choice_seed,
+                )
                 sampling = SamplingConfig(
                     enable_thinking=enable_thinking,
                     max_tokens=max_tokens,
                     eos_scale=eos_scale,
                     think_scale=think_scale,
                     seed=choice_seed,
+                    planned_tool_calls=planned_tools,
+                    structured_output=None if planned_tools else structured,
                 )
                 content_parts: list[str] = []
                 reasoning_parts: list[str] = []
+                tool_calls_out: list[dict[str, Any]] = []
                 done_ev: GenerationEvent | None = None
                 for ev in generate_stream(vocab, sampling):
                     if ev.kind == EventKind.DONE:
                         done_ev = ev
+                    elif ev.kind == EventKind.TOOL_CALL_END:
+                        tool_calls_out.append(
+                            {
+                                "id": ev.call_id,
+                                "type": "function",
+                                "function": {"name": ev.tool_name, "arguments": ev.text},
+                            }
+                        )
                     elif mapped := _chat_event_channel(ev, think_format):
                         field, text = mapped
                         (reasoning_parts if field == "reasoning_content" else content_parts).append(text)
@@ -323,10 +493,13 @@ def build_openai_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
                 assert done_ev is not None
                 total_reasoning += done_ev.reasoning_tokens
                 total_answer += done_ev.answer_tokens
+                content_str = "".join(content_parts)
                 message: dict[str, Any] = {
                     "role": "assistant",
-                    "content": "".join(content_parts),
+                    "content": None if (tool_calls_out and not content_str) else content_str,
                 }
+                if tool_calls_out:
+                    message["tool_calls"] = tool_calls_out
                 if enable_thinking and think_format == "separate":
                     message["reasoning_content"] = "".join(reasoning_parts)
                 choices.append(
@@ -357,12 +530,23 @@ def build_openai_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
         include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
         pacer = TokenPacer(effective_tps(model, cfg.tps))
         enable_thinking, think_scale, eos_scale, _ = resolve_thinking(body, cfg, seed)
+        planned_tools = plan_tool_calls(
+            tools=tools,
+            choice=tool_choice,
+            prior_tool_turns=prior_tool_turns,
+            vocab=vocab,
+            settings=cfg,
+            id_prefix="call",
+            seed=seed,
+        )
         sampling = SamplingConfig(
             enable_thinking=enable_thinking,
             max_tokens=max_tokens,
             eos_scale=eos_scale,
             think_scale=think_scale,
             seed=seed,
+            planned_tool_calls=planned_tools,
+            structured_output=None if planned_tools else structured,
         )
 
         async def stream_chat() -> AsyncIterator[str]:
@@ -386,10 +570,37 @@ def build_openai_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
 
             yield chunk({"role": "assistant", "content": ""})
             done_ev: GenerationEvent | None = None
+            tool_idx = -1
             for ev in generate_stream(vocab, sampling):
                 if ev.kind == EventKind.DONE:
                     done_ev = ev
                     yield chunk({}, finish_reason=ev.finish_reason)
+                elif ev.kind == EventKind.TOOL_CALL_START:
+                    tool_idx += 1
+                    yield chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": tool_idx,
+                                    "id": ev.call_id,
+                                    "type": "function",
+                                    "function": {"name": ev.tool_name, "arguments": ""},
+                                }
+                            ]
+                        }
+                    )
+                elif ev.kind == EventKind.TOOL_CALL_DELTA:
+                    yield chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": tool_idx,
+                                    "function": {"arguments": ev.text},
+                                }
+                            ]
+                        }
+                    )
+                    await pacer.pace()
                 elif mapped := _chat_event_channel(ev, think_format):
                     field, text = mapped
                     yield chunk({field: text})
@@ -426,6 +637,23 @@ def build_openai_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
         seed = parse_optional_int(body.get("seed"))
         enable_thinking, think_scale, eos_scale, effort = resolve_thinking(body, cfg, seed)
 
+        raw_tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+        tools = _parse_openai_tools(raw_tools)
+        tool_choice = _parse_openai_tool_choice(body)
+        prior_tool_turns = _count_responses_tool_turns(body.get("input"))
+        text_cfg = body.get("text") if isinstance(body.get("text"), dict) else {}
+        structured = _parse_openai_structured_output(text_cfg.get("format"))
+
+        planned_tools = plan_tool_calls(
+            tools=tools,
+            choice=tool_choice,
+            prior_tool_turns=prior_tool_turns,
+            vocab=vocab,
+            settings=cfg,
+            id_prefix="call",
+            seed=seed,
+        )
+
         input_text = "\n".join(
             part
             for part in (extract_text(instructions), extract_text(body.get("input")))
@@ -438,6 +666,8 @@ def build_openai_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
             eos_scale=eos_scale,
             think_scale=think_scale,
             seed=seed,
+            planned_tool_calls=planned_tools,
+            structured_output=None if planned_tools else structured,
         )
 
         event_iter = _iter_responses_events(
@@ -448,6 +678,9 @@ def build_openai_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
             instructions=instructions,
             max_output_tokens=raw_max_out,
             reasoning_effort=effort,
+            raw_tools=[t for t in raw_tools if isinstance(t, dict)],
+            raw_tool_choice=body.get("tool_choice"),
+            parallel_tool_calls=tool_choice.allow_parallel,
         )
 
         if not stream:
@@ -466,6 +699,7 @@ def build_openai_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
                 if event_type in (
                     "response.reasoning_summary_text.delta",
                     "response.output_text.delta",
+                    "response.function_call_arguments.delta",
                 ):
                     await pacer.pace()
 

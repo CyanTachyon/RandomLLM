@@ -26,6 +26,7 @@
 - **0 GB 显存、0 FLOPs 前向计算**：纯 CPU 轻松运行。
 - **全协议 100.0% 缓存命中率**：基于输出与输入严格条件独立 $P(y \mid x) = P(y)$ 的数学性质，实现零成本 100% 缓存读取。
 - **原生测试时扩展（Test-Time Compute Scaling）**：支持默认 50% 概率自适应思考，以及从 `minimal` 到 `max` 的 6 档思考强度，高强度下可输出 **30,000+ tokens 雷霆大思考**。
+- **多轮工具调用与结构化输出**：全三协议原生支持 Function Calling / Tool Use 与 JSON Schema 结构化输出；严格按 Schema 生成合法随机 JSON（字符串依然从真实词表抽卡），并通过轮次衰减概率 $p(r) = 0.85 \times 0.55^r$ 自然支持多轮 Agent 工具循环而不陷入死循环。
 - **严格无偏决策 API**：在 Gemini Decisions API（`noul`、`choice`、`score`）上基于均匀单纯形 $\text{Dirichlet}(1, \dots, 1)$ 采样，保证任意 $K$ 选一问题严格 $1/K$ 绝对公平。
 
 > *注：RandomLLM 是一个严格遵循各大厂商线上协议规范的娱乐整活 / 客户端联调 / 压测 Mock 服务。所有接口结构、SSE 事件流、Token 计数与缓存字段均经过官方 OpenAI、Anthropic 与 Google GenAI Python SDK 的真实端到端测试验证。*
@@ -84,11 +85,11 @@ $$p(t) = \min\left(1,\; \frac{1}{V + 1} + \frac{2t}{L^2}\right)$$
 
 ## 协议兼容性
 
-| 厂商协议 | 支持接口 | 流式 | 思考参数支持 |
+| 厂商协议 | 支持接口 | 流式 | 思考 / 工具调用 / 结构化输出 |
 | :--- | :--- | :---: | :--- |
-| **OpenAI** | `GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/responses` | SSE | `reasoning_effort`、`reasoning.effort`、`enable_thinking`、`think_format`（`separate` / `inline`） |
-| **Anthropic** | `GET /v1/models`、`POST /v1/messages`、`POST /v1/messages/count_tokens` | SSE | `thinking`（`enabled` / `disabled` / `adaptive`、`budget_tokens`）、`output_config.effort` |
-| **Google Gemini** | `GET /v1beta/models`、`POST /v1beta/models/{m}:generateContent`、`:streamGenerateContent`、`:countTokens`、`POST /v1beta/decisions` | SSE & JSON 数组 | `generationConfig.thinkingConfig`（`thinkingLevel`、`thinkingBudget`、`includeThoughts`） |
+| **OpenAI** | `GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/responses` | SSE | `reasoning_effort`、`reasoning.effort`、`tools`/`tool_choice`、`response_format` / `text.format` |
+| **Anthropic** | `GET /v1/models`、`POST /v1/messages`、`POST /v1/messages/count_tokens` | SSE | `thinking`、`output_config.effort`、`tools`/`tool_choice`（`tool_use`）、`output_config.format` |
+| **Google Gemini** | `GET /v1beta/models`、`POST /v1beta/models/{m}:generateContent`、`:streamGenerateContent`、`:countTokens`、`POST /v1beta/decisions` | SSE & JSON 数组 | `thinkingConfig`、`functionDeclarations`/`toolConfig`、`responseMimeType`/`responseSchema` |
 
 ---
 

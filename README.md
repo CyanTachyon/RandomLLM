@@ -26,6 +26,7 @@ Designed as a drop-in, production-grade serving stack for **OpenAI** (Chat Compl
 - **0 GB VRAM** and **0 FLOPs** per forward pass — runs effortlessly on any CPU.
 - **100.0% Prompt Cache Hit Rate** across all three protocols, guaranteed by strict statistical conditional independence $P(y \mid x) = P(y)$.
 - **Native Test-Time Compute Scaling**: stochastic adaptive thinking (50% default activation) and a 6-tier reasoning effort spectrum (`minimal` → `max`) capable of sustained **30,000+ token reasoning traces**.
+- **Agentic Multi-Turn Tool Calling & Structured Outputs**: generates 100% JSON-Schema-valid random arguments across all three protocols, with turn-decaying invocation probability $p(r) = p_0 \cdot \gamma^r$ that naturally drives multi-turn agent loops without infinite recursion.
 - **Provably Unbiased Closed-Ended Decisions**: exact $1/K$ fairness on the Gemini Decisions API (`noul`, `choice`, `score`) via uniform Dirichlet simplex sampling.
 
 > *Note: RandomLLM is a faithfully engineered satirical / protocol-testing / load-testing mock LLM server. Every wire schema, SSE lifecycle, token counter, and SDK integration is 100% real and verified against the official OpenAI, Anthropic, and Google GenAI Python SDKs.*
@@ -80,7 +81,14 @@ Because the output distribution is strictly invariant to the input prefix, every
 - **Anthropic**: `input_tokens == 0`, `cache_creation_input_tokens == 0`, `cache_read_input_tokens == total_input`
 - **Google Gemini**: `cachedContentTokenCount == promptTokenCount` (and `total_cached_tokens == total_input_tokens` on Decisions API)
 
-### 6. Unbiased Simplex Decisions (`POST /v1beta/decisions`)
+### 6. Agentic Tool Calling & Structured Outputs
+When tools are supplied, RandomLLM inspects the prior tool-call turns $r$ in the conversation history and triggers tool calls with exponentially decaying probability (while strictly respecting explicit `tool_choice` / `functionCallingConfig` directives):
+
+$$p_{\text{tool}}(r) = p_0 \cdot \gamma^r \quad (\text{default } p_0 = 0.85,\; \gamma = 0.55)$$
+
+Every tool argument payload and structured output (`response_format`, `text.format`, `output_config.format`, `responseSchema`) is synthesized by a recursive JSON Schema generator supporting `$ref`/`$defs`, `anyOf`/`oneOf`/`allOf`, `enum`, `const`, numeric bounds, array bounds, `format` (`uuid`, `email`, `date`, `date-time`, `uri`), and Gemini uppercase schema types — with string leaves sampled directly from the real BPE vocabulary.
+
+### 7. Unbiased Simplex Decisions (`POST /v1beta/decisions`)
 For closed-ended evaluation (`noul`, `choice`, `score`), RandomLLM samples normalized probability vectors directly from the uniform simplex $\text{Dirichlet}(1, \dots, 1)$, guaranteeing exact $1/K$ symmetry across all $K$ options with calibrated `confidence`, expected `score`, and **0 output tokens**.
 
 ---
@@ -94,17 +102,17 @@ For closed-ended evaluation (`noul`, `choice`, `score`), RandomLLM samples norma
 | **Binary Decision Calibration (`noul`)** | **50.00%** | Maximum entropy, zero confirmation bias |
 | **4-Way Multiple Choice (Decisions API)** | **25.00%** | Exact analytical expectation ($\text{Dirichlet}(1^4)$) |
 | **10-Way Multiple Choice (Decisions API)** | **10.00%** | Exact analytical expectation ($\text{Dirichlet}(1^{10})$) |
-| **Protocol Conformance Suite** | **25 / 25** | Verified with official OpenAI, Anthropic, & Google GenAI SDKs |
+| **Protocol Conformance Suite** | **32 / 32** | Verified with official OpenAI, Anthropic, & Google GenAI SDKs |
 
 ---
 
 ## Protocol Compatibility
 
-| Provider | Endpoints | Streaming | Thinking Controls |
+| Provider | Endpoints | Streaming | Thinking / Tools / Structured Output |
 | :--- | :--- | :---: | :--- |
-| **OpenAI** | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses` | SSE | `reasoning_effort`, `reasoning.effort`, `enable_thinking`, `think_format` (`separate` / `inline`) |
-| **Anthropic** | `GET /v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens` | SSE | `thinking` (`enabled` / `disabled` / `adaptive`, `budget_tokens`), `output_config.effort` |
-| **Google Gemini** | `GET /v1beta/models`, `POST /v1beta/models/{m}:generateContent`, `:streamGenerateContent`, `:countTokens`, `POST /v1beta/decisions` | SSE & JSON Array | `generationConfig.thinkingConfig` (`thinkingLevel`, `thinkingBudget`, `includeThoughts`) |
+| **OpenAI** | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses` | SSE | `reasoning_effort`, `reasoning.effort`, `tools`/`tool_choice`, `response_format` / `text.format` |
+| **Anthropic** | `GET /v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens` | SSE | `thinking`, `output_config.effort`, `tools`/`tool_choice` (`tool_use`), `output_config.format` |
+| **Google Gemini** | `GET /v1beta/models`, `POST /v1beta/models/{m}:generateContent`, `:streamGenerateContent`, `:countTokens`, `POST /v1beta/decisions` | SSE & JSON Array | `thinkingConfig`, `functionDeclarations`/`toolConfig`, `responseMimeType`/`responseSchema` |
 
 ---
 
@@ -136,6 +144,8 @@ random-llm --port 8000
 | `--max-tokens` | `65536` | Default hard cap when request omits `max_tokens` |
 | `--tps` | `60.0` | Base streaming TPS for `Random-V1` (`Random-V1-flash` runs at 5x; `0` disables throttling) |
 | `--think-format` | `separate` | OpenAI Chat thinking output: `separate` (`reasoning_content`) or `inline` (`<think>...</think>`) |
+| `--tool-prob` | `0.85` | Turn-0 probability of invoking tools when `tools` are provided (`tool_choice=auto`) |
+| `--tool-decay` | `0.55` | Per-turn multiplicative decay for multi-turn tool calls ($p(r) = p_0 \cdot \gamma^r$) |
 
 ---
 

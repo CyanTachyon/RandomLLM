@@ -20,7 +20,7 @@ from google.genai import types as gtypes
 from openai import NotFoundError, OpenAI
 from openai.types.responses import Response as OpenAIResponse
 from openai.types.responses import ResponseStreamEvent
-from pydantic import TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter
 
 from random_llm.app import (
     DEFAULT_MODEL,
@@ -30,7 +30,9 @@ from random_llm.app import (
     _resolve_thinking,
     create_app,
 )
+from random_llm.common import ToolChoiceSpec, ToolDef, plan_tool_calls, tool_call_probability
 from random_llm.sampler import EventKind, SamplingConfig, generate_stream, step_hazard
+from random_llm.schema_gen import generate_from_schema
 from random_llm.vocab import load_vocab
 
 
@@ -895,3 +897,492 @@ def test_decisions_choice_is_uniform_and_validates_bad_requests(client: TestClie
         ).status_code
         == 400
     )
+
+
+# --- JSON Schema random generator & multi-turn tool decay tests ---
+
+
+class _WeatherQuery(BaseModel):
+    city: str
+    unit: str = Field(..., pattern="^(celsius|fahrenheit)$")
+    days: int = Field(..., ge=1, le=7)
+    include_hourly: bool
+
+
+class _TaskReport(BaseModel):
+    title: str
+    priority: int = Field(..., ge=1, le=5)
+    status: str
+    tags: list[str]
+    request_id: str
+
+
+def test_schema_generator_respects_complex_constraints(vocab):
+    import random
+
+    schema = {
+        "$defs": {
+            "Tag": {"type": "string", "minLength": 2, "maxLength": 12},
+        },
+        "type": "object",
+        "required": ["id", "email", "created_date", "status", "score", "tags", "version"],
+        "properties": {
+            "id": {"type": "string", "format": "uuid"},
+            "email": {"type": "string", "format": "email"},
+            "created_date": {"type": "string", "format": "date"},
+            "status": {"enum": ["open", "closed", "pending"]},
+            "version": {"const": 2},
+            "score": {"type": "integer", "minimum": 10, "maximum": 20},
+            "tags": {"type": "array", "items": {"$ref": "#/$defs/Tag"}, "minItems": 2, "maxItems": 4},
+        },
+    }
+    rng = random.Random(42)
+    obj = generate_from_schema(schema, vocab, rng)
+    assert len(obj["id"]) == 36
+    assert "@" in obj["email"]
+    assert len(obj["created_date"]) == 10
+    assert obj["status"] in {"open", "closed", "pending"}
+    assert obj["version"] == 2
+    assert 10 <= obj["score"] <= 20
+    assert 2 <= len(obj["tags"]) <= 4
+    assert all(2 <= len(t) <= 12 for t in obj["tags"])
+
+    # Gemini UPPERCASE type compatibility
+    gemini_schema = {
+        "type": "OBJECT",
+        "required": ["count", "ok"],
+        "properties": {
+            "count": {"type": "INTEGER", "minimum": 1, "maximum": 3},
+            "ok": {"type": "BOOLEAN"},
+        },
+    }
+    g_obj = generate_from_schema(gemini_schema, vocab, rng)
+    assert 1 <= g_obj["count"] <= 3
+    assert isinstance(g_obj["ok"], bool)
+
+
+def test_multi_turn_tool_call_probability_decays_and_terminates(vocab):
+    probs = [tool_call_probability(r) for r in range(6)]
+    assert all(b < a for a, b in zip(probs, probs[1:]))
+
+    settings = ServerSettings()
+    tools = [ToolDef(name="search", schema={"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]})]
+    choice = ToolChoiceSpec(mode="auto", allow_parallel=False)
+
+    turn_counts = []
+    for conv_seed in range(100):
+        turns = 0
+        while turns < 20:
+            planned = plan_tool_calls(
+                tools=tools,
+                choice=choice,
+                prior_tool_turns=turns,
+                vocab=vocab,
+                settings=settings,
+                seed=conv_seed,
+            )
+            if not planned:
+                break
+            turns += 1
+        turn_counts.append(turns)
+
+    # All simulated agent loops should terminate naturally well below cap, with multi-turn activity
+    assert max(turn_counts) < 20
+    assert any(t >= 2 for t in turn_counts)
+    assert 0.8 <= statistics.mean(turn_counts) <= 3.5
+
+
+# --- OpenAI SDK tool calling & structured outputs E2E ---
+
+
+def test_openai_sdk_chat_tool_calling_and_multi_turn_loop(sdk_client: OpenAI):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch weather forecast",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string", "minLength": 1},
+                        "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                        "days": {"type": "integer", "minimum": 1, "maximum": 7},
+                        "include_hourly": {"type": "boolean"},
+                    },
+                    "required": ["city", "unit", "days", "include_hourly"],
+                },
+            },
+        }
+    ]
+
+    # Required tool call with thinking enabled -> reasoning + valid schema JSON args
+    res = sdk_client.chat.completions.create(
+        model=DEFAULT_MODEL,
+        messages=[{"role": "user", "content": "What is the weather?"}],
+        tools=tools,
+        tool_choice="required",
+        reasoning_effort="low",
+        seed=501,
+    )
+    assert res.choices[0].finish_reason == "tool_calls"
+    tc = res.choices[0].message.tool_calls
+    assert tc is not None and len(tc) >= 1
+    assert tc[0].function.name == "get_weather"
+    parsed_args = _WeatherQuery.model_validate_json(tc[0].function.arguments)
+    assert 1 <= parsed_args.days <= 7
+
+    # Streaming tool call emits incremental argument chunks that parse to valid schema JSON
+    stream = sdk_client.chat.completions.create(
+        model=DEFAULT_MODEL,
+        messages=[{"role": "user", "content": "Stream weather call"}],
+        tools=tools,
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        reasoning_effort="none",
+        stream=True,
+        seed=502,
+    )
+    arg_pieces: list[str] = []
+    saw_name = None
+    finish = None
+    for chunk in stream:
+        if chunk.choices:
+            delta = chunk.choices[0].delta
+            if delta.tool_calls:
+                fn = delta.tool_calls[0].function
+                if fn and fn.name:
+                    saw_name = fn.name
+                if fn and fn.arguments:
+                    arg_pieces.append(fn.arguments)
+            if chunk.choices[0].finish_reason:
+                finish = chunk.choices[0].finish_reason
+    assert saw_name == "get_weather"
+    assert finish == "tool_calls"
+    _WeatherQuery.model_validate_json("".join(arg_pieces))
+
+    # Multi-turn agent loop: eventually terminates with final assistant text
+    messages: list[dict] = [{"role": "user", "content": "Keep checking weather until done"}]
+    tool_rounds = 0
+    for step in range(15):
+        turn = sdk_client.chat.completions.create(
+            model=DEFAULT_MODEL,
+            messages=messages,
+            tools=tools,
+            reasoning_effort="none",
+            seed=600 + step,
+        )
+        msg = turn.choices[0].message
+        if turn.choices[0].finish_reason == "tool_calls" and msg.tool_calls:
+            tool_rounds += 1
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [c.model_dump() for c in msg.tool_calls],
+                }
+            )
+            for call in msg.tool_calls:
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": '{"temp": 22}'})
+        else:
+            assert turn.choices[0].finish_reason == "stop"
+            assert isinstance(msg.content, str)
+            break
+    else:
+        pytest.fail("OpenAI chat multi-turn tool loop did not converge within 15 rounds")
+    assert tool_rounds >= 1
+
+
+def test_openai_sdk_chat_and_responses_structured_outputs(sdk_client: OpenAI):
+    schema = {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "minLength": 1},
+            "priority": {"type": "integer", "minimum": 1, "maximum": 5},
+            "status": {"type": "string", "enum": ["todo", "doing", "done"]},
+            "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3},
+            "request_id": {"type": "string", "format": "uuid"},
+        },
+        "required": ["title", "priority", "status", "tags", "request_id"],
+        "additionalProperties": False,
+    }
+
+    # Chat json_schema
+    res = sdk_client.chat.completions.create(
+        model=DEFAULT_MODEL,
+        messages=[{"role": "user", "content": "Generate report"}],
+        reasoning_effort="none",
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "task_report", "schema": schema, "strict": True},
+        },
+        seed=510,
+    )
+    report = _TaskReport.model_validate_json(res.choices[0].message.content)
+    assert report.status in {"todo", "doing", "done"}
+
+    # Chat json_object
+    res_obj = sdk_client.chat.completions.create(
+        model=DEFAULT_MODEL,
+        messages=[{"role": "user", "content": "Any JSON"}],
+        reasoning_effort="none",
+        response_format={"type": "json_object"},
+        seed=511,
+    )
+    assert isinstance(json.loads(res_obj.choices[0].message.content), dict)
+
+    # Responses API json_schema + function_call streaming validation
+    resp_struct = sdk_client.responses.create(
+        model=DEFAULT_MODEL,
+        input="Generate structured response",
+        reasoning={"effort": "low"},
+        text={"format": {"type": "json_schema", "name": "task_report", "schema": schema}},
+        extra_body={"seed": 512},
+    )
+    assert resp_struct.status == "completed"
+    _TaskReport.model_validate_json(resp_struct.output_text)
+
+
+def test_openai_responses_tool_calling_stream_pydantic(client: TestClient, sdk_client: OpenAI):
+    resp_tools = [
+        {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Weather lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "minLength": 1},
+                    "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                    "days": {"type": "integer", "minimum": 1, "maximum": 7},
+                    "include_hourly": {"type": "boolean"},
+                },
+                "required": ["city", "unit", "days", "include_hourly"],
+            },
+        }
+    ]
+    event_adapter = TypeAdapter(ResponseStreamEvent)
+    with client.stream(
+        "POST",
+        "/v1/responses",
+        json={
+            "model": DEFAULT_MODEL,
+            "input": "Check Tokyo weather",
+            "tools": resp_tools,
+            "tool_choice": "required",
+            "reasoning": {"effort": "low"},
+            "stream": True,
+            "seed": 520,
+        },
+    ) as stream_res:
+        assert stream_res.status_code == 200
+        events = [
+            event_adapter.validate_python(json.loads(line[6:]))
+            for line in stream_res.iter_lines()
+            if line.startswith("data: ")
+        ]
+    assert events[-1].type == "response.completed"
+    fc_items = [it for it in events[-1].response.output if it.type == "function_call"]
+    assert len(fc_items) >= 1
+    _WeatherQuery.model_validate_json(fc_items[0].arguments)
+
+    # SDK non-stream check
+    resp_fc = sdk_client.responses.create(
+        model=DEFAULT_MODEL,
+        input="Check weather via SDK",
+        tools=resp_tools,
+        tool_choice="required",
+        reasoning={"effort": "none"},
+        extra_body={"seed": 521},
+    )
+    assert resp_fc.output[0].type == "function_call"
+    _WeatherQuery.model_validate_json(resp_fc.output[0].arguments)
+
+
+# --- Anthropic SDK (Claude Code) tool calling & structured outputs E2E ---
+
+
+def test_anthropic_sdk_tool_use_and_structured_output(client: TestClient, anthropic_client: Anthropic):
+    tools = [
+        {
+            "name": "get_weather",
+            "description": "Get weather",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "minLength": 1},
+                    "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                    "days": {"type": "integer", "minimum": 1, "maximum": 7},
+                    "include_hourly": {"type": "boolean"},
+                },
+                "required": ["city", "unit", "days", "include_hourly"],
+            },
+        }
+    ]
+
+    # Non-stream thinking + tool_use
+    msg = anthropic_client.messages.create(
+        model=DEFAULT_MODEL,
+        max_tokens=1024,
+        messages=[{"role": "user", "content": "Check weather"}],
+        tools=tools,
+        tool_choice={"type": "any"},
+        thinking={"type": "enabled", "budget_tokens": 30},
+        extra_body={"seed": 701},
+    )
+    assert msg.stop_reason == "tool_use"
+    tool_blocks = [b for b in msg.content if b.type == "tool_use"]
+    assert len(tool_blocks) >= 1
+    assert tool_blocks[0].name == "get_weather"
+    _WeatherQuery.model_validate(tool_blocks[0].input)
+
+    # Strict Pydantic check on streaming input_json_delta events
+    event_adapter = TypeAdapter(RawMessageStreamEvent)
+    with client.stream(
+        "POST",
+        "/v1/messages",
+        headers={"anthropic-version": "2023-06-01"},
+        json={
+            "model": DEFAULT_MODEL,
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "Stream tool use"}],
+            "tools": tools,
+            "tool_choice": {"type": "tool", "name": "get_weather"},
+            "thinking": {"type": "disabled"},
+            "stream": True,
+            "seed": 702,
+        },
+    ) as stream_res:
+        assert stream_res.status_code == 200
+        events = [
+            event_adapter.validate_python(json.loads(line[6:]))
+            for line in stream_res.iter_lines()
+            if line.startswith("data: ")
+        ]
+    assert any(
+        ev.type == "content_block_delta" and ev.delta.type == "input_json_delta" for ev in events
+    )
+    assert events[-1].type == "message_stop"
+
+    # Anthropic structured output via output_config.format
+    struct_msg = anthropic_client.messages.create(
+        model=DEFAULT_MODEL,
+        max_tokens=1024,
+        messages=[{"role": "user", "content": "Return structured report"}],
+        thinking={"type": "disabled"},
+        extra_body={
+            "seed": 703,
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "minLength": 1},
+                            "priority": {"type": "integer", "minimum": 1, "maximum": 5},
+                            "status": {"type": "string", "enum": ["todo", "done"]},
+                            "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                            "request_id": {"type": "string", "format": "uuid"},
+                        },
+                        "required": ["title", "priority", "status", "tags", "request_id"],
+                    },
+                }
+            },
+        },
+    )
+    assert struct_msg.stop_reason == "end_turn"
+    _TaskReport.model_validate_json(struct_msg.content[0].text)
+
+
+# --- Google GenAI SDK tool calling & structured outputs E2E ---
+
+
+def test_gemini_sdk_function_calling_and_structured_output(gemini_client: genai.Client):
+    tool = gtypes.Tool(
+        function_declarations=[
+            gtypes.FunctionDeclaration(
+                name="get_weather",
+                description="Get weather",
+                parameters=gtypes.Schema(
+                    type=gtypes.Type.OBJECT,
+                    properties={
+                        "city": gtypes.Schema(type=gtypes.Type.STRING),
+                        "unit": gtypes.Schema(type=gtypes.Type.STRING, enum=["celsius", "fahrenheit"]),
+                        "days": gtypes.Schema(type=gtypes.Type.INTEGER, minimum=1, maximum=7),
+                        "include_hourly": gtypes.Schema(type=gtypes.Type.BOOLEAN),
+                    },
+                    required=["city", "unit", "days", "include_hourly"],
+                ),
+            )
+        ]
+    )
+
+    # Non-stream function call with thinking enabled
+    resp = gemini_client.models.generate_content(
+        model=DEFAULT_MODEL,
+        contents="Check weather in Osaka",
+        config=gtypes.GenerateContentConfig(
+            tools=[tool],
+            tool_config=gtypes.ToolConfig(
+                function_calling_config=gtypes.FunctionCallingConfig(
+                    mode=gtypes.FunctionCallingConfigMode.ANY
+                )
+            ),
+            thinking_config=gtypes.ThinkingConfig(
+                include_thoughts=True,
+                thinking_level=gtypes.ThinkingLevel.LOW,
+            ),
+            seed=801,
+        ),
+    )
+    fcs = [p.function_call for p in resp.candidates[0].content.parts if p.function_call]
+    assert len(fcs) >= 1
+    assert fcs[0].name == "get_weather"
+    _WeatherQuery.model_validate(fcs[0].args)
+
+    # Streaming function call
+    stream = gemini_client.models.generate_content_stream(
+        model=DEFAULT_MODEL,
+        contents="Stream function call",
+        config=gtypes.GenerateContentConfig(
+            tools=[tool],
+            tool_config=gtypes.ToolConfig(
+                function_calling_config=gtypes.FunctionCallingConfig(
+                    mode=gtypes.FunctionCallingConfigMode.ANY
+                )
+            ),
+            thinking_config=gtypes.ThinkingConfig(thinking_budget=0),
+            seed=802,
+        ),
+    )
+    stream_fcs = [
+        p.function_call
+        for chunk in stream
+        for c in (chunk.candidates or [])
+        for p in ((c.content.parts if c.content else None) or [])
+        if p.function_call
+    ]
+    assert len(stream_fcs) >= 1
+    _WeatherQuery.model_validate(stream_fcs[0].args)
+
+    # Structured output with Pydantic response_schema
+    resp_json = gemini_client.models.generate_content(
+        model=DEFAULT_MODEL,
+        contents="Return structured report",
+        config=gtypes.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema={
+                "type": "OBJECT",
+                "properties": {
+                    "title": {"type": "STRING"},
+                    "priority": {"type": "INTEGER", "minimum": 1, "maximum": 5},
+                    "status": {"type": "STRING", "enum": ["todo", "done"]},
+                    "tags": {"type": "ARRAY", "items": {"type": "STRING"}, "minItems": 1},
+                    "request_id": {"type": "STRING", "format": "uuid"},
+                },
+                "required": ["title", "priority", "status", "tags", "request_id"],
+            },
+            thinking_config=gtypes.ThinkingConfig(thinking_budget=0),
+            seed=803,
+        ),
+    )
+    _TaskReport.model_validate_json(resp_json.text)

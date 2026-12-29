@@ -13,15 +13,18 @@ from .common import (
     MODEL_CREATED_ISO,
     ServerSettings,
     TokenPacer,
+    ToolChoiceSpec,
+    ToolDef,
     effective_tps,
     extract_text,
     new_id,
     parse_int,
     parse_optional_int,
+    plan_tool_calls,
     resolve_thinking,
     sse_event,
 )
-from .sampler import EventKind, SamplingConfig, generate_stream
+from .sampler import EventKind, SamplingConfig, StructuredOutputSpec, generate_stream
 from .vocab import Vocab
 
 
@@ -68,6 +71,75 @@ def _count_anthropic_input(body: dict[str, Any], vocab: Vocab) -> int:
     return vocab.count_tokens(text)
 
 
+def _parse_anthropic_tools(raw_tools: Any) -> list[ToolDef]:
+    if not isinstance(raw_tools, list):
+        return []
+    result: list[ToolDef] = []
+    for item in raw_tools:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if isinstance(name, str) and name:
+            schema = item.get("input_schema")
+            result.append(ToolDef(name=name, schema=schema if isinstance(schema, dict) else None))
+    return result
+
+
+def _parse_anthropic_tool_choice(raw: Any) -> ToolChoiceSpec:
+    if not isinstance(raw, dict):
+        return ToolChoiceSpec(mode="auto", allow_parallel=True)
+    tc_type = str(raw.get("type", "auto")).strip().lower()
+    allow_parallel = not bool(raw.get("disable_parallel_tool_use", False))
+    if tc_type == "none":
+        return ToolChoiceSpec(mode="none", allow_parallel=allow_parallel)
+    if tc_type == "any":
+        return ToolChoiceSpec(mode="required", allow_parallel=allow_parallel)
+    if tc_type == "tool":
+        name = raw.get("name")
+        if isinstance(name, str) and name:
+            return ToolChoiceSpec(mode="required", allowed_names=(name,), allow_parallel=False)
+    return ToolChoiceSpec(mode="auto", allow_parallel=allow_parallel)
+
+
+def _count_anthropic_tool_turns(messages: Any) -> int:
+    if not isinstance(messages, list):
+        return 0
+    turns = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if msg.get("role") == "assistant" and isinstance(content, list):
+            if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content):
+                turns += 1
+    if turns > 0:
+        return turns
+    # Fallback: count user messages containing tool_result blocks
+    return sum(
+        1
+        for msg in messages
+        if isinstance(msg, dict)
+        and isinstance(msg.get("content"), list)
+        and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in msg["content"])
+    )
+
+
+def _parse_anthropic_structured_output(body: dict[str, Any]) -> StructuredOutputSpec | None:
+    out_cfg = body.get("output_config")
+    fmt = out_cfg.get("format") if isinstance(out_cfg, dict) else None
+    if fmt is None:
+        fmt = body.get("output_format")
+    if not isinstance(fmt, dict):
+        return None
+    if str(fmt.get("type", "")).strip().lower() == "json_schema":
+        schema = fmt.get("schema")
+        return StructuredOutputSpec(
+            mode="json_schema",
+            schema=schema if isinstance(schema, dict) else None,
+        )
+    return None
+
+
 def _iter_anthropic_events(
     *,
     vocab: Vocab,
@@ -100,6 +172,8 @@ def _iter_anthropic_events(
     think_buf: list[str] = []
     text_idx: int | None = None
     text_buf: list[str] = []
+    tool_idx: int | None = None
+    emitted_tool_calls = False
 
     def open_text() -> Iterator[tuple[str, dict[str, Any]]]:
         nonlocal text_idx
@@ -171,6 +245,45 @@ def _iter_anthropic_events(
             )
         elif ev.kind == EventKind.THINK_END and think_idx is not None:
             yield from close_thinking()
+        elif ev.kind == EventKind.TOOL_CALL_START:
+            emitted_tool_calls = True
+            tool_idx = len(content_blocks)
+            yield (
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": tool_idx,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": ev.call_id,
+                        "name": ev.tool_name,
+                        "input": {},
+                    },
+                },
+            )
+        elif ev.kind == EventKind.TOOL_CALL_DELTA and tool_idx is not None:
+            yield (
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": tool_idx,
+                    "delta": {"type": "input_json_delta", "partial_json": ev.text},
+                },
+            )
+        elif ev.kind == EventKind.TOOL_CALL_END and tool_idx is not None:
+            yield (
+                "content_block_stop",
+                {"type": "content_block_stop", "index": tool_idx},
+            )
+            content_blocks.append(
+                {
+                    "type": "tool_use",
+                    "id": ev.call_id,
+                    "name": ev.tool_name,
+                    "input": ev.arguments if isinstance(ev.arguments, dict) else {},
+                }
+            )
+            tool_idx = None
         elif ev.kind == EventKind.TEXT:
             if text_idx is None:
                 yield from open_text()
@@ -187,12 +300,18 @@ def _iter_anthropic_events(
             ended_inside_thinking = think_idx is not None
             if think_idx is not None:
                 yield from close_thinking()
-            if text_idx is None and not ended_inside_thinking:
+            if text_idx is None and not ended_inside_thinking and not emitted_tool_calls:
                 yield from open_text()
             if text_idx is not None:
                 yield from close_text()
 
-            stop_reason = "end_turn" if ev.finish_reason == "stop" else "max_tokens"
+            if ev.finish_reason == "tool_calls":
+                stop_reason = "tool_use"
+            elif ev.finish_reason == "stop":
+                stop_reason = "end_turn"
+            else:
+                stop_reason = "max_tokens"
+
             usage = _anthropic_usage(input_tokens, ev.total_tokens)
             yield (
                 "message_delta",
@@ -240,6 +359,20 @@ def build_anthropic_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
         seed = parse_optional_int(body.get("seed"))
         enable_thinking, think_scale, eos_scale, _ = resolve_thinking(body, cfg, seed)
 
+        tools = _parse_anthropic_tools(body.get("tools"))
+        tool_choice = _parse_anthropic_tool_choice(body.get("tool_choice"))
+        prior_tool_turns = _count_anthropic_tool_turns(body.get("messages"))
+        structured = _parse_anthropic_structured_output(body)
+        planned_tools = plan_tool_calls(
+            tools=tools,
+            choice=tool_choice,
+            prior_tool_turns=prior_tool_turns,
+            vocab=vocab,
+            settings=cfg,
+            id_prefix="toolu",
+            seed=seed,
+        )
+
         input_tokens = _count_anthropic_input(body, vocab)
         sampling = SamplingConfig(
             enable_thinking=enable_thinking,
@@ -247,6 +380,8 @@ def build_anthropic_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
             eos_scale=eos_scale,
             think_scale=think_scale,
             seed=seed,
+            planned_tool_calls=planned_tools,
+            structured_output=None if planned_tools else structured,
         )
 
         event_iter = _iter_anthropic_events(
@@ -273,6 +408,7 @@ def build_anthropic_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
                 if event_type == "content_block_delta" and payload["delta"]["type"] in (
                     "thinking_delta",
                     "text_delta",
+                    "input_json_delta",
                 ):
                     await pacer.pace()
 

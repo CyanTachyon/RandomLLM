@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import random
@@ -15,15 +16,24 @@ from .common import (
     BUILTIN_MODEL_MAP,
     ServerSettings,
     TokenPacer,
+    ToolChoiceSpec,
+    ToolDef,
     effective_tps,
     extract_text,
     new_id,
     parse_int,
     parse_optional_int,
+    plan_tool_calls,
     resolve_thinking,
     sse_data,
 )
-from .sampler import EventKind, GenerationEvent, SamplingConfig, generate_stream
+from .sampler import (
+    EventKind,
+    GenerationEvent,
+    SamplingConfig,
+    StructuredOutputSpec,
+    generate_stream,
+)
 from .vocab import Vocab
 
 
@@ -78,6 +88,103 @@ def _include_thoughts(body: dict[str, Any]) -> bool:
             if "include_thoughts" in t_cfg and isinstance(t_cfg["include_thoughts"], bool):
                 return t_cfg["include_thoughts"]
     return True
+
+
+def _parse_gemini_tools(raw_tools: Any) -> list[ToolDef]:
+    if not isinstance(raw_tools, list):
+        return []
+    result: list[ToolDef] = []
+    for entry in raw_tools:
+        if not isinstance(entry, dict):
+            continue
+        decls = entry.get("functionDeclarations") or entry.get("function_declarations") or []
+        if not isinstance(decls, list):
+            continue
+        for decl in decls:
+            if not isinstance(decl, dict):
+                continue
+            name = decl.get("name")
+            if isinstance(name, str) and name:
+                schema = (
+                    decl.get("parametersJsonSchema")
+                    or decl.get("parameters_json_schema")
+                    or decl.get("parameters")
+                )
+                result.append(ToolDef(name=name, schema=schema if isinstance(schema, dict) else None))
+    return result
+
+
+def _parse_gemini_tool_choice(body: dict[str, Any]) -> ToolChoiceSpec:
+    tool_cfg = body.get("toolConfig") or body.get("tool_config")
+    if not isinstance(tool_cfg, dict):
+        return ToolChoiceSpec(mode="auto", allow_parallel=True)
+    fc_cfg = tool_cfg.get("functionCallingConfig") or tool_cfg.get("function_calling_config")
+    if not isinstance(fc_cfg, dict):
+        return ToolChoiceSpec(mode="auto", allow_parallel=True)
+
+    raw_mode = str(fc_cfg.get("mode") or "AUTO").strip().upper()
+    allowed_raw = fc_cfg.get("allowedFunctionNames") or fc_cfg.get("allowed_function_names") or []
+    allowed = tuple(str(n) for n in allowed_raw if isinstance(n, str) and n)
+
+    if raw_mode == "NONE":
+        return ToolChoiceSpec(mode="none", allowed_names=allowed, allow_parallel=True)
+    if raw_mode in ("ANY", "VALIDATED"):
+        return ToolChoiceSpec(mode="required", allowed_names=allowed, allow_parallel=True)
+    return ToolChoiceSpec(mode="auto", allowed_names=allowed, allow_parallel=True)
+
+
+def _count_gemini_tool_turns(contents: Any) -> int:
+    if not isinstance(contents, list):
+        return 0
+    call_turns = 0
+    resp_turns = 0
+    for content in contents:
+        if not isinstance(content, dict):
+            continue
+        parts = content.get("parts")
+        if not isinstance(parts, list):
+            continue
+        if any(isinstance(p, dict) and ("functionCall" in p or "function_call" in p) for p in parts):
+            call_turns += 1
+        if any(isinstance(p, dict) and ("functionResponse" in p or "function_response" in p) for p in parts):
+            resp_turns += 1
+    return max(call_turns, resp_turns)
+
+
+def _parse_gemini_structured_output(gen_cfg: dict[str, Any]) -> StructuredOutputSpec | None:
+    mime = str(
+        gen_cfg.get("responseMimeType") or gen_cfg.get("response_mime_type") or ""
+    ).strip().lower()
+    schema = (
+        gen_cfg.get("responseJsonSchema")
+        or gen_cfg.get("response_json_schema")
+        or gen_cfg.get("responseSchema")
+        or gen_cfg.get("response_schema")
+    )
+    schema_dict = schema if isinstance(schema, dict) else None
+    if mime == "text/x.enum":
+        return StructuredOutputSpec(mode="enum", schema=schema_dict)
+    if mime == "application/json":
+        return StructuredOutputSpec(
+            mode="json_schema" if schema_dict else "json_object",
+            schema=schema_dict,
+        )
+    if schema_dict is not None:
+        return StructuredOutputSpec(mode="json_schema", schema=schema_dict)
+    return None
+
+
+def _gemini_function_call_part(ev: GenerationEvent, with_thought_sig: bool) -> dict[str, Any]:
+    part: dict[str, Any] = {
+        "functionCall": {
+            "id": ev.call_id,
+            "name": ev.tool_name,
+            "args": ev.arguments if isinstance(ev.arguments, dict) else {},
+        }
+    }
+    if with_thought_sig and ev.call_id:
+        part["thoughtSignature"] = base64.b64encode(ev.call_id.encode("utf-8")).decode("ascii")
+    return part
 
 
 def _gemini_chunk(
@@ -239,24 +346,43 @@ def build_google_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
         include_thoughts = _include_thoughts(body)
         enable_thinking, think_scale, eos_scale, _ = resolve_thinking(body, cfg, seed)
 
+        tools = _parse_gemini_tools(body.get("tools"))
+        tool_choice = _parse_gemini_tool_choice(body)
+        prior_tool_turns = _count_gemini_tool_turns(body.get("contents"))
+        structured = _parse_gemini_structured_output(gen_cfg)
+        planned_tools = plan_tool_calls(
+            tools=tools,
+            choice=tool_choice,
+            prior_tool_turns=prior_tool_turns,
+            vocab=vocab,
+            settings=cfg,
+            id_prefix="fc",
+            seed=seed,
+        )
+
         sampling = SamplingConfig(
             enable_thinking=enable_thinking,
             max_tokens=max_tokens,
             eos_scale=eos_scale,
             think_scale=think_scale,
             seed=seed,
+            planned_tool_calls=planned_tools,
+            structured_output=None if planned_tools else structured,
         )
         response_id = new_id("gem")
 
         if action == "generateContent":
             think_parts: list[str] = []
             text_parts: list[str] = []
+            fc_parts: list[dict[str, Any]] = []
             done_ev: GenerationEvent | None = None
             for ev in generate_stream(vocab, sampling):
                 if ev.kind == EventKind.THINK_TEXT:
                     think_parts.append(ev.text)
                 elif ev.kind == EventKind.TEXT:
                     text_parts.append(ev.text)
+                elif ev.kind == EventKind.TOOL_CALL_END:
+                    fc_parts.append(_gemini_function_call_part(ev, enable_thinking))
                 elif ev.kind == EventKind.DONE:
                     done_ev = ev
 
@@ -264,10 +390,11 @@ def build_google_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
             parts: list[dict[str, Any]] = []
             if include_thoughts and think_parts:
                 parts.append({"text": "".join(think_parts), "thought": True})
+            parts.extend(fc_parts)
             if text_parts or not parts:
                 parts.append({"text": "".join(text_parts)})
 
-            finish_reason = "STOP" if done_ev.finish_reason == "stop" else "MAX_TOKENS"
+            finish_reason = "STOP" if done_ev.finish_reason in ("stop", "tool_calls") else "MAX_TOKENS"
             return JSONResponse(
                 _gemini_chunk(
                     response_id=response_id,
@@ -299,8 +426,15 @@ def build_google_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
                         parts=[{"text": ev.text}],
                     )
                     await pacer.pace()
+                elif ev.kind == EventKind.TOOL_CALL_END:
+                    yield _gemini_chunk(
+                        response_id=response_id,
+                        model_id=model_id,
+                        parts=[_gemini_function_call_part(ev, enable_thinking)],
+                    )
+                    await pacer.pace()
                 elif ev.kind == EventKind.DONE:
-                    finish_reason = "STOP" if ev.finish_reason == "stop" else "MAX_TOKENS"
+                    finish_reason = "STOP" if ev.finish_reason in ("stop", "tool_calls") else "MAX_TOKENS"
                     yield _gemini_chunk(
                         response_id=response_id,
                         model_id=model_id,
