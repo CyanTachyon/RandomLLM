@@ -1521,3 +1521,10 @@ def test_landing_page_serves_html(client: TestClient):
     assert "Random-V1" in r.text
     assert "Random-Embed-V1" in r.text
     assert "Random-Image-V1" in r.text
+    assert 'href="/favicon.svg"' in r.text
+
+    for icon_path in ("/favicon.svg", "/favicon.ico"):
+        ic = client.get(icon_path)
+        assert ic.status_code == 200
+        assert "image/svg+xml" in ic.headers["content-type"]
+        assert "<svg" in ic.text

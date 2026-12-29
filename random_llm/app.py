@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from . import __version__
 from .anthropic_api import (
@@ -68,10 +68,32 @@ def create_app(settings: ServerSettings | None = None, vocab: Vocab | None = Non
     app.state.vocab = loaded_vocab
 
     _landing_html = (Path(__file__).parent / "landing.html").read_text(encoding="utf-8")
+    _favicon_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+        "<defs>"
+        '<linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+        '<stop offset="0%" stop-color="#7c5cff"/>'
+        '<stop offset="50%" stop-color="#00e5ff"/>'
+        '<stop offset="100%" stop-color="#ff3d9a"/>'
+        "</linearGradient>"
+        "</defs>"
+        '<rect x="1" y="1" width="30" height="30" rx="9" fill="url(#g)"/>'
+        '<rect x="7" y="7" width="18" height="18" rx="4.5" fill="#05060b"/>'
+        "</svg>"
+    )
 
     @app.get("/", include_in_schema=False)
     async def landing() -> HTMLResponse:
         return HTMLResponse(_landing_html)
+
+    @app.get("/favicon.svg", include_in_schema=False)
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(
+            content=_favicon_svg,
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
