@@ -57,3 +57,6 @@ random-llm = "random_llm.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["random_llm*"]
+
+[tool.setuptools.package-data]
+random_llm = ["landing.html"]

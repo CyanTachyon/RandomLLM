@@ -1,0 +1,1587 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RandomLLM — Zero-Parameter Maximum-Entropy Foundation Models</title>
+  <meta name="description" content="Random-V1, Random-V1-flash, Random-Embed-V1 & Random-Image-V1: Zero-parameter maximum-entropy reasoning & multimodal API compatible with OpenAI, Anthropic (Claude Code), and Google Gemini." />
+  <style>
+    :root {
+      --bg: #05060b;
+      --bg-elev: rgba(14, 17, 28, 0.72);
+      --bg-card: rgba(17, 21, 36, 0.68);
+      --border: rgba(148, 163, 255, 0.14);
+      --border-strong: rgba(148, 163, 255, 0.34);
+      --text: #eef2ff;
+      --muted: #94a3b8;
+      --dim: #64748b;
+      --accent: #7c5cff;
+      --accent-2: #00e5ff;
+      --accent-3: #ff3d9a;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      overflow-x: hidden;
+      min-height: 100vh;
+    }
+
+    /* Ambient animated backdrop */
+    #bg-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 0;
+      pointer-events: none;
+    }
+
+    .aurora {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      background:
+        radial-gradient(60% 45% at 18% 12%, rgba(124, 92, 255, 0.22), transparent 65%),
+        radial-gradient(50% 40% at 85% 18%, rgba(0, 229, 255, 0.16), transparent 65%),
+        radial-gradient(45% 40% at 50% 95%, rgba(255, 61, 154, 0.12), transparent 65%);
+      filter: blur(18px);
+    }
+
+    .wrap {
+      position: relative;
+      z-index: 1;
+      max-width: 1140px;
+      margin: 0 auto;
+      padding: 0 24px 96px;
+    }
+
+    /* Top Navigation */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 22px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      backdrop-filter: blur(10px);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 17px;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .brand-orb {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2), var(--accent-3));
+      box-shadow: 0 0 22px rgba(124, 92, 255, 0.65);
+      position: relative;
+    }
+
+    .brand-orb::after {
+      content: "";
+      position: absolute;
+      inset: 5px;
+      border-radius: 4px;
+      background: #05060b;
+    }
+
+    nav {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 14px;
+    }
+
+    nav a {
+      color: var(--muted);
+      text-decoration: none;
+      transition: color 0.18s;
+    }
+
+    nav a:hover { color: var(--text); }
+
+    .nav-btn {
+      padding: 7px 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: rgba(124, 92, 255, 0.14);
+      color: var(--text) !important;
+      font-weight: 500;
+    }
+
+    .nav-btn:hover {
+      background: rgba(124, 92, 255, 0.28);
+      box-shadow: 0 0 18px rgba(124, 92, 255, 0.35);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 82px 0 56px;
+      text-align: center;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: rgba(17, 21, 36, 0.75);
+      font-size: 12.5px;
+      color: #cbd5ff;
+      font-family: var(--mono);
+      margin-bottom: 26px;
+      box-shadow: 0 0 24px rgba(0, 229, 255, 0.12);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 10px var(--green);
+      animation: pulse 2s infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.85); }
+    }
+
+    h1 {
+      font-size: clamp(46px, 8.2vw, 88px);
+      font-weight: 800;
+      letter-spacing: -0.045em;
+      line-height: 1.02;
+      margin-bottom: 20px;
+      background: linear-gradient(125deg, #ffffff 15%, #a5b4fc 48%, #00e5ff 78%, #ff6ec7 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      background-size: 200% auto;
+      animation: shimmer 9s linear infinite;
+    }
+
+    @keyframes shimmer {
+      to { background-position: 200% center; }
+    }
+
+    .subtitle {
+      max-width: 720px;
+      margin: 0 auto 34px;
+      font-size: clamp(16px, 2.1vw, 20px);
+      color: var(--muted);
+      font-weight: 400;
+    }
+
+    .subtitle strong { color: var(--text); font-weight: 600; }
+
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 14px;
+      margin-bottom: 48px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 13px 24px;
+      border-radius: 12px;
+      font-size: 15px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: transform 0.15s, box-shadow 0.2s, background 0.2s;
+      font-family: var(--sans);
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent), #5b7cfa 55%, #00c4ff);
+      color: #fff;
+      box-shadow: 0 8px 30px rgba(124, 92, 255, 0.42);
+    }
+
+    .btn-primary:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 12px 38px rgba(0, 229, 255, 0.45);
+    }
+
+    .btn-ghost {
+      background: rgba(255, 255, 255, 0.04);
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    .btn-ghost:hover {
+      background: rgba(255, 255, 255, 0.09);
+      transform: translateY(-2px);
+    }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+      margin-bottom: 72px;
+    }
+
+    .kpi {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px 18px;
+      backdrop-filter: blur(14px);
+      text-align: left;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .kpi::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 2px;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2), transparent);
+      opacity: 0.7;
+    }
+
+    .kpi-val {
+      font-size: 30px;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      font-family: var(--mono);
+      margin-bottom: 4px;
+      background: linear-gradient(90deg, #fff, #b9d7ff);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .kpi-label {
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .kpi-sub {
+      font-size: 11.5px;
+      color: var(--dim);
+      margin-top: 4px;
+      font-family: var(--mono);
+    }
+
+    /* Sections */
+    section {
+      margin-bottom: 76px;
+    }
+
+    .sec-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 22px;
+      flex-wrap: wrap;
+    }
+
+    .sec-kicker {
+      font-family: var(--mono);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.14em;
+      color: var(--accent-2);
+      margin-bottom: 6px;
+    }
+
+    h2 {
+      font-size: clamp(24px, 3.6vw, 34px);
+      font-weight: 750;
+      letter-spacing: -0.03em;
+    }
+
+    .sec-desc {
+      color: var(--muted);
+      font-size: 14.5px;
+      max-width: 560px;
+    }
+
+    /* Glass Panels */
+    .panel {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      backdrop-filter: blur(18px);
+      overflow: hidden;
+      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.5);
+    }
+
+    .tabs {
+      display: flex;
+      gap: 4px;
+      padding: 12px 14px 0;
+      border-bottom: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.02);
+      overflow-x: auto;
+    }
+
+    .tab {
+      padding: 10px 16px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+      white-space: nowrap;
+      transition: color 0.15s, border-color 0.15s;
+      font-family: var(--sans);
+    }
+
+    .tab:hover { color: var(--text); }
+    .tab.active {
+      color: var(--text);
+      border-bottom-color: var(--accent-2);
+    }
+
+    .tab-pane {
+      display: none;
+      padding: 22px;
+    }
+
+    .tab-pane.active { display: block; }
+
+    /* Playground Controls */
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+      align-items: center;
+    }
+
+    select, input[type="text"], textarea {
+      background: rgba(5, 7, 14, 0.85);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 10px 13px;
+      font-size: 13.5px;
+      font-family: var(--sans);
+      outline: none;
+      transition: border-color 0.18s;
+    }
+
+    select:focus, input[type="text"]:focus, textarea:focus {
+      border-color: var(--accent-2);
+    }
+
+    .prompt-row {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+
+    .prompt-row input { flex: 1; min-width: 0; }
+
+    .btn-sm {
+      padding: 10px 18px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      font-weight: 600;
+    }
+
+    .btn-danger {
+      background: rgba(239, 68, 68, 0.18);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fecaca;
+    }
+
+    /* Live Telemetry Bar */
+    .telemetry {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 14px;
+    }
+
+    .telemetry span b { color: var(--text); font-weight: 600; }
+    .telemetry .ok { color: var(--green); }
+
+    /* Output boxes */
+    .think-box {
+      border: 1px solid rgba(124, 92, 255, 0.3);
+      background: rgba(124, 92, 255, 0.07);
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      display: none;
+    }
+
+    .think-box.visible { display: block; }
+
+    .think-head {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: #c4b5fd;
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .stream-out {
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 240px;
+      overflow-y: auto;
+      color: #dbeafe;
+    }
+
+    .think-box .stream-out {
+      color: #c7d2fe;
+      max-height: 180px;
+      opacity: 0.9;
+    }
+
+    .answer-box {
+      border: 1px solid var(--border);
+      background: rgba(4, 6, 12, 0.72);
+      border-radius: 12px;
+      padding: 14px 16px;
+      min-height: 110px;
+    }
+
+    .answer-label {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--accent-2);
+      margin-bottom: 6px;
+    }
+
+    /* Image Studio */
+    .img-stage {
+      display: grid;
+      grid-template-columns: 280px 1fr;
+      gap: 20px;
+      align-items: center;
+    }
+
+    .img-frame {
+      width: 280px;
+      height: 280px;
+      border-radius: 14px;
+      border: 1px solid var(--border-strong);
+      background: repeating-conic-gradient(#111626 0% 25%, #090c17 0% 50%) 50% / 20px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .img-frame img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      image-rendering: pixelated;
+    }
+
+    .img-placeholder {
+      color: var(--dim);
+      font-family: var(--mono);
+      font-size: 12px;
+      text-align: center;
+      padding: 20px;
+    }
+
+    /* Decisions visualizer */
+    .dec-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+      margin-top: 14px;
+    }
+
+    .dec-card {
+      background: rgba(5, 7, 14, 0.7);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+
+    .dec-title {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--accent-2);
+      margin-bottom: 8px;
+    }
+
+    .bar-row {
+      margin: 7px 0;
+      font-size: 12.5px;
+      font-family: var(--mono);
+    }
+
+    .bar-head {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 3px;
+    }
+
+    .bar-track {
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.07);
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 0.35s ease;
+    }
+
+    /* Embedding Heatmap */
+    .emb-heat {
+      display: grid;
+      grid-template-columns: repeat(32, 1fr);
+      gap: 3px;
+      margin-top: 10px;
+    }
+
+    .emb-cell {
+      height: 18px;
+      border-radius: 3px;
+    }
+
+    /* Model Family Cards */
+    .models-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 16px;
+    }
+
+    .model-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 22px;
+      backdrop-filter: blur(12px);
+      transition: border-color 0.2s, transform 0.2s;
+    }
+
+    .model-card:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-2px);
+    }
+
+    .model-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+
+    .model-name {
+      font-family: var(--mono);
+      font-size: 18px;
+      font-weight: 700;
+      color: #fff;
+    }
+
+    .badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(124, 92, 255, 0.18);
+      border: 1px solid rgba(124, 92, 255, 0.4);
+      color: #d8ccff;
+    }
+
+    .badge.cyan {
+      background: rgba(0, 229, 255, 0.13);
+      border-color: rgba(0, 229, 255, 0.38);
+      color: #a5f3fc;
+    }
+
+    .badge.pink {
+      background: rgba(255, 61, 154, 0.14);
+      border-color: rgba(255, 61, 154, 0.38);
+      color: #fbcfe8;
+    }
+
+    .badge.green {
+      background: rgba(34, 197, 94, 0.14);
+      border-color: rgba(34, 197, 94, 0.38);
+      color: #bbf7d0;
+    }
+
+    .model-desc {
+      font-size: 13.8px;
+      color: var(--muted);
+      margin-bottom: 14px;
+    }
+
+    .spec-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: #cbd5e1;
+    }
+
+    .spec-tags span {
+      padding: 4px 8px;
+      border-radius: 7px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+    }
+
+    /* Thunder-Thinking Bar Chart */
+    .scale-chart {
+      padding: 22px;
+      display: grid;
+      gap: 12px;
+    }
+
+    .scale-row {
+      display: grid;
+      grid-template-columns: 92px 1fr 130px;
+      gap: 14px;
+      align-items: center;
+      font-family: var(--mono);
+      font-size: 12.5px;
+    }
+
+    .scale-track {
+      height: 16px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.05);
+      overflow: hidden;
+    }
+
+    .scale-bar {
+      height: 100%;
+      border-radius: 8px;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2), var(--accent-3));
+      box-shadow: 0 0 14px rgba(0, 229, 255, 0.35);
+    }
+
+    /* Code Snippets */
+    .code-wrap {
+      position: relative;
+    }
+
+    pre {
+      margin: 0;
+      padding: 20px;
+      background: rgba(4, 6, 12, 0.85);
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.65;
+      color: #dbeafe;
+      overflow-x: auto;
+    }
+
+    .copy-btn {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: rgba(17, 21, 36, 0.9);
+      color: var(--text);
+      font-size: 12px;
+      font-family: var(--mono);
+      cursor: pointer;
+    }
+
+    .copy-btn:hover { background: rgba(124, 92, 255, 0.3); }
+
+    /* Endpoint Table */
+    .ep-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+
+    .ep-table th, .ep-table td {
+      padding: 13px 18px;
+      text-align: left;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    .ep-table th {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    .ep-table code {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: #a5f3fc;
+      background: rgba(0, 229, 255, 0.08);
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+
+    footer {
+      border-top: 1px solid rgba(255, 255, 255, 0.07);
+      padding-top: 28px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 14px;
+      color: var(--dim);
+      font-size: 13px;
+    }
+
+    footer a {
+      color: var(--muted);
+      text-decoration: none;
+    }
+
+    footer a:hover { color: var(--text); }
+
+    @media (max-width: 860px) {
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+      .models-grid, .dec-grid, .img-stage { grid-template-columns: 1fr; }
+      .img-frame { width: 100%; max-width: 300px; margin: 0 auto; }
+      nav a:not(.nav-btn) { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="bg-canvas"></canvas>
+  <div class="aurora"></div>
+
+  <div class="wrap">
+    <header>
+      <a class="brand" href="#">
+        <span class="brand-orb"></span>
+        <span>RandomLLM</span>
+      </a>
+      <nav>
+        <a href="#playground">Playground</a>
+        <a href="#models">Models</a>
+        <a href="#integrate">Quickstart</a>
+        <a href="#endpoints">Endpoints</a>
+        <a class="nav-btn" href="https://github.com/CyanTachyon/RandomLLM" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </header>
+
+    <section class="hero">
+      <div class="pill">
+        <span class="dot"></span>
+        <span id="live-status">ONLINE · o200k_harmony (199,998 BPE) · 0.00 GB VRAM · 100.0% Cache Hit</span>
+      </div>
+      <h1>Random-V1</h1>
+      <p class="subtitle">
+        The world's first <strong>zero-parameter, maximum-entropy</strong> multimodal reasoning suite.
+        Drop-in compatible with <strong>OpenAI</strong>, <strong>Anthropic (Claude Code)</strong>, and <strong>Google Gemini</strong> — with <strong>100% prefix cache hit rate</strong> and zero neural bias.
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="#playground">⚡ Try Live Playground</a>
+        <a class="btn btn-ghost" href="#integrate">🔌 Connect Your SDK / Claude Code</a>
+        <a class="btn btn-ghost" href="/v1/models" target="_blank">GET /v1/models</a>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-val">0.00 B</div>
+          <div class="kpi-label">Active &amp; Total Parameters</div>
+          <div class="kpi-sub">100% sparse · 0 FLOPs/token</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-val">100.0%</div>
+          <div class="kpi-label">Prompt Cache Hit Rate</div>
+          <div class="kpi-sub">P(y | x) = P(y) · $0 cache write</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-val">300 t/s</div>
+          <div class="kpi-label">Flash Throughput</div>
+          <div class="kpi-sub">5x drift-free SSE pacing</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-val">0 Steps</div>
+          <div class="kpi-label">Step-0 Diffusion Image</div>
+          <div class="kpi-sub">Pure Gaussian prior &lt;10 ms</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live Interactive Playground -->
+    <section id="playground">
+      <div class="sec-head">
+        <div>
+          <div class="sec-kicker">Interactive Sandbox</div>
+          <h2>Live Inference Playground</h2>
+        </div>
+        <p class="sec-desc">Every tab below hits the live API endpoints hosted on this origin in real time — no mocks, no API key required.</p>
+      </div>
+
+      <div class="panel">
+        <div class="tabs" data-group="play">
+          <button class="tab active" data-tab="play-chat">⚡ Reasoning &amp; Chat Stream</button>
+          <button class="tab" data-tab="play-img">🎨 Step-0 Image Studio</button>
+          <button class="tab" data-tab="play-dec">⚖️ Decisions API</button>
+          <button class="tab" data-tab="play-emb">🧬 Hypersphere Embeddings</button>
+        </div>
+
+        <!-- Chat & Thinking -->
+        <div class="tab-pane active" id="play-chat">
+          <div class="controls">
+            <select id="chat-model" aria-label="Model">
+              <option value="Random-V1-flash" selected>Random-V1-flash (300 tok/s)</option>
+              <option value="Random-V1">Random-V1 (60 tok/s)</option>
+            </select>
+            <select id="chat-effort" aria-label="Reasoning Effort">
+              <option value="auto">Thinking: Auto (50% coin flip)</option>
+              <option value="none">Effort: none (No thinking)</option>
+              <option value="minimal">Effort: minimal (~15 tok)</option>
+              <option value="low" selected>Effort: low (~50 tok)</option>
+              <option value="medium">Effort: medium (~350 tok)</option>
+              <option value="high">Effort: high (~1,500 tok)</option>
+              <option value="xhigh">Effort: xhigh (~4,500 tok)</option>
+              <option value="max">Effort: max (~13,000+ tok ⚡)</option>
+            </select>
+          </div>
+          <div class="prompt-row">
+            <input id="chat-prompt" type="text" value="Prove P = NP or suggest what to eat for dinner." placeholder="Enter any prompt..." />
+            <button id="chat-run" class="btn btn-primary btn-sm">Generate</button>
+            <button id="chat-stop" class="btn btn-danger btn-sm" style="display:none;">Stop</button>
+          </div>
+          <div class="telemetry">
+            <span>Speed: <b id="stat-tps">0.0</b> tok/s</span>
+            <span>Reasoning: <b id="stat-rtok">0</b> tok</span>
+            <span>Answer: <b id="stat-atok">0</b> tok</span>
+            <span>Cache Hit: <b id="stat-cache" class="ok">100.0%</b></span>
+            <span>Status: <b id="stat-state">idle</b></span>
+          </div>
+          <div id="think-box" class="think-box">
+            <div class="think-head">
+              <span>&lt;think&gt; REASONING TRACE</span>
+              <span id="think-badge">streaming...</span>
+            </div>
+            <div id="think-out" class="stream-out"></div>
+          </div>
+          <div class="answer-box">
+            <div class="answer-label">ASSISTANT OUTPUT</div>
+            <div id="answer-out" class="stream-out" style="color:#94a3b8;">Click "Generate" to witness pure uniform maximum-entropy token sampling live.</div>
+          </div>
+        </div>
+
+        <!-- Step-0 Image Studio -->
+        <div class="tab-pane" id="play-img">
+          <div class="controls">
+            <select id="img-size">
+              <option value="128x128">128 × 128</option>
+              <option value="256x256" selected>256 × 256</option>
+              <option value="512x512">512 × 512</option>
+            </select>
+            <select id="img-bg">
+              <option value="opaque" selected>RGB Opaque</option>
+              <option value="transparent">RGBA Transparent</option>
+            </select>
+          </div>
+          <div class="prompt-row">
+            <input id="img-prompt" type="text" value="An astronaut cat contemplating maximum entropy on Mars" />
+            <button id="img-run" class="btn btn-primary btn-sm">Synthesize (0 Steps)</button>
+          </div>
+          <div class="img-stage">
+            <div class="img-frame" id="img-frame">
+              <div class="img-placeholder">Step-0 prior awaits.<br/>Click Synthesize.</div>
+            </div>
+            <div>
+              <div class="telemetry" style="margin-bottom:10px;">
+                <span>Model: <b>Random-Image-V1</b></span>
+                <span>Denoising Steps: <b class="ok">0</b></span>
+                <span>Latency: <b id="img-ms">—</b></span>
+                <span>Size: <b id="img-bytes">—</b></span>
+              </div>
+              <p class="sec-desc">
+                Powered by <code>POST /v1/images/generations</code> using pure Python stdlib (<code>struct</code> + <code>zlib</code>).
+                Skips all 50 diffusion steps to preserve 100% pristine high-entropy pixel aesthetics.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Decisions API -->
+        <div class="tab-pane" id="play-dec">
+          <div class="prompt-row">
+            <input id="dec-prompt" type="text" value="Should we deploy Random-V1 to production on Friday at 5:59 PM?" />
+            <button id="dec-run" class="btn btn-primary btn-sm">Roll Decisions API</button>
+          </div>
+          <div class="telemetry">
+            <span>Endpoint: <b>POST /v1beta/decisions</b></span>
+            <span>Distribution: <b>Dirichlet(1, …, 1)</b></span>
+            <span>Output Tokens: <b class="ok">0</b></span>
+            <span>Cache Hit: <b class="ok" id="dec-cache">100.0%</b></span>
+          </div>
+          <div id="dec-out" class="dec-grid">
+            <div class="dec-card"><div class="dec-title">NOUL (YES / NO)</div><p class="sec-desc">Click "Roll Decisions API" for calibrated unbiased probabilities.</p></div>
+            <div class="dec-card"><div class="dec-title">CHOICE (1/K FAIRNESS)</div><p class="sec-desc">Uniform simplex probabilities across mutually exclusive actions.</p></div>
+            <div class="dec-card"><div class="dec-title">SCORE (RUBRIC 0–3)</div><p class="sec-desc">Probability-weighted expected score with full rubric legend.</p></div>
+          </div>
+        </div>
+
+        <!-- Embeddings -->
+        <div class="tab-pane" id="play-emb">
+          <div class="prompt-row">
+            <input id="emb-a" type="text" value="maximum entropy reasoning" placeholder="Text A" />
+            <input id="emb-b" type="text" value="maximum entropy reasoning" placeholder="Text B (try changing it!)" />
+            <button id="emb-run" class="btn btn-primary btn-sm">Embed &amp; Compare</button>
+          </div>
+          <div class="telemetry">
+            <span>Model: <b>Random-Embed-V1</b></span>
+            <span>Dims: <b>1536</b></span>
+            <span>||v||₂: <b id="emb-norm">—</b></span>
+            <span>Cosine(A, B): <b id="emb-cos" class="ok">—</b></span>
+          </div>
+          <div class="answer-box" style="min-height:auto;">
+            <div class="answer-label">FIRST 64 DIMENSIONS VISUALIZATION (TEXT A)</div>
+            <div id="emb-heat" class="emb-heat"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Model Family & Test-Time Scaling -->
+    <section id="models">
+      <div class="sec-head">
+        <div>
+          <div class="sec-kicker">Model Suite</div>
+          <h2>Zero-Parameter Architecture</h2>
+        </div>
+        <p class="sec-desc">Four specialized models served from a single lightweight process — no GPU, no weights, 100% protocol fidelity.</p>
+      </div>
+
+      <div class="models-grid" style="margin-bottom: 20px;">
+        <div class="model-card">
+          <div class="model-top">
+            <span class="model-name">Random-V1</span>
+            <span class="badge">Flagship Reasoning</span>
+          </div>
+          <p class="model-desc">Uniform BPE sampling over 199,998 <code>o200k_harmony</code> tokens with Rayleigh termination, stochastic thinking, multi-turn tool calling, and structured outputs.</p>
+          <div class="spec-tags">
+            <span>60 tok/s</span><span>1M ctx</span><span>64K max out</span><span>100% cache hit</span>
+          </div>
+        </div>
+        <div class="model-card">
+          <div class="model-top">
+            <span class="model-name">Random-V1-flash</span>
+            <span class="badge cyan">5× Throughput</span>
+          </div>
+          <p class="model-desc">Identical thinking spectrum, schema-valid tool calling, and decisions engine accelerated 5× via drift-free monotonic SSE pacing.</p>
+          <div class="spec-tags">
+            <span>300 tok/s</span><span>50% auto-think</span><span>minimal → max</span><span>Claude Code ready</span>
+          </div>
+        </div>
+        <div class="model-card">
+          <div class="model-top">
+            <span class="model-name">Random-Embed-V1</span>
+            <span class="badge green">Unit Hypersphere</span>
+          </div>
+          <p class="model-desc">Deterministic SHA-256 seeded isotropic Gaussian projections onto S^(d-1). Exact 1.0 self-similarity and near-orthogonal separation for RAG testing.</p>
+          <div class="spec-tags">
+            <span>1–8192 dims</span><span>float &amp; base64</span><span>OpenAI + Gemini</span>
+          </div>
+        </div>
+        <div class="model-card">
+          <div class="model-top">
+            <span class="model-name">Random-Image-V1</span>
+            <span class="badge pink">Step-0 Diffusion</span>
+          </div>
+          <p class="model-desc">Instantaneous RGB / transparent RGBA white-noise PNG synthesis with zero denoising steps and zero external image dependencies.</p>
+          <div class="spec-tags">
+            <span>Up to 2048×2048</span><span>&lt;10 ms</span><span>RGB / RGBA PNG</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div style="padding: 18px 22px 6px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+          <strong style="font-size:15px;">Empirical Test-Time Compute Scaling (Mean Reasoning Tokens)</strong>
+          <span style="font-family:var(--mono); font-size:12px; color:var(--muted);">p(t) = min(1, 1/(V+1) + 2t / L²)</span>
+        </div>
+        <div class="scale-chart">
+          <div class="scale-row"><span>minimal</span><div class="scale-track"><div class="scale-bar" style="width:1.5%"></div></div><span style="text-align:right;">14.5 tok</span></div>
+          <div class="scale-row"><span>low</span><div class="scale-track"><div class="scale-bar" style="width:3.5%"></div></div><span style="text-align:right;">50.7 tok</span></div>
+          <div class="scale-row"><span>medium</span><div class="scale-track"><div class="scale-bar" style="width:12%"></div></div><span style="text-align:right;">331.4 tok</span></div>
+          <div class="scale-row"><span>high</span><div class="scale-track"><div class="scale-bar" style="width:30%"></div></div><span style="text-align:right;">1,273.5 tok</span></div>
+          <div class="scale-row"><span>xhigh</span><div class="scale-track"><div class="scale-bar" style="width:62%"></div></div><span style="text-align:right;">4,358.8 tok</span></div>
+          <div class="scale-row"><span style="color:#ff6ec7; font-weight:700;">max ⚡</span><div class="scale-track"><div class="scale-bar" style="width:100%"></div></div><span style="text-align:right; color:#ff6ec7; font-weight:700;">13,209 tok</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quickstart Integration Snippets -->
+    <section id="integrate">
+      <div class="sec-head">
+        <div>
+          <div class="sec-kicker">Drop-in Integration</div>
+          <h2>Connect in 10 Seconds</h2>
+        </div>
+        <p class="sec-desc">Any non-empty API key works. Point your existing SDK, IDE agent, or CLI straight at <code id="origin-inline" style="color:#a5f3fc;font-family:var(--mono);"></code>.</p>
+      </div>
+
+      <div class="panel">
+        <div class="tabs" data-group="code">
+          <button class="tab active" data-tab="code-claude">Claude Code</button>
+          <button class="tab" data-tab="code-openai">OpenAI SDK</button>
+          <button class="tab" data-tab="code-anthropic">Anthropic SDK</button>
+          <button class="tab" data-tab="code-gemini">Google GenAI SDK</button>
+          <button class="tab" data-tab="code-curl">cURL</button>
+        </div>
+
+        <div class="tab-pane active" id="code-claude" style="padding:0;">
+          <div class="code-wrap">
+            <button class="copy-btn" data-copy="pre-claude">Copy</button>
+            <pre id="pre-claude"></pre>
+          </div>
+        </div>
+        <div class="tab-pane" id="code-openai" style="padding:0;">
+          <div class="code-wrap">
+            <button class="copy-btn" data-copy="pre-openai">Copy</button>
+            <pre id="pre-openai"></pre>
+          </div>
+        </div>
+        <div class="tab-pane" id="code-anthropic" style="padding:0;">
+          <div class="code-wrap">
+            <button class="copy-btn" data-copy="pre-anthropic">Copy</button>
+            <pre id="pre-anthropic"></pre>
+          </div>
+        </div>
+        <div class="tab-pane" id="code-gemini" style="padding:0;">
+          <div class="code-wrap">
+            <button class="copy-btn" data-copy="pre-gemini">Copy</button>
+            <pre id="pre-gemini"></pre>
+          </div>
+        </div>
+        <div class="tab-pane" id="code-curl" style="padding:0;">
+          <div class="code-wrap">
+            <button class="copy-btn" data-copy="pre-curl">Copy</button>
+            <pre id="pre-curl"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Protocol Matrix -->
+    <section id="endpoints">
+      <div class="sec-head">
+        <div>
+          <div class="sec-kicker">API Surface</div>
+          <h2>Supported Endpoints</h2>
+        </div>
+      </div>
+
+      <div class="panel" style="overflow-x:auto;">
+        <table class="ep-table">
+          <thead>
+            <tr>
+              <th>Protocol</th>
+              <th>Routes</th>
+              <th>Capabilities</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>OpenAI</strong></td>
+              <td><code>/v1/models</code> <code>/v1/chat/completions</code> <code>/v1/responses</code> <code>/v1/embeddings</code> <code>/v1/images/generations</code></td>
+              <td>SSE streaming, <code>reasoning_content</code> / <code>inline</code> think, multi-turn <code>tool_calls</code>, JSON Schema, 100% cache hit, float/base64 embeddings, Step-0 PNG</td>
+            </tr>
+            <tr>
+              <td><strong>Anthropic</strong></td>
+              <td><code>/v1/models</code> <code>/v1/messages</code> <code>/v1/messages/count_tokens</code></td>
+              <td>Claude Code compatible, <code>thinking</code> + <code>signature</code> blocks, <code>output_config.effort</code>, multi-turn <code>tool_use</code>, <code>output_config.format</code>, 100% <code>cache_read</code></td>
+            </tr>
+            <tr>
+              <td><strong>Google Gemini</strong></td>
+              <td><code>/v1beta/models</code> <code>:generateContent</code> <code>:streamGenerateContent</code> <code>:countTokens</code> <code>:embedContent</code> <code>:batchEmbedContents</code> <code>/v1beta/decisions</code></td>
+              <td><code>thinkingConfig</code>, <code>functionCall</code> + <code>thoughtSignature</code>, <code>responseSchema</code>, <code>responseModalities: ["IMAGE"]</code>, Decisions API (<code>noul</code> / <code>choice</code> / <code>score</code>)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer>
+      <span>RandomLLM v1.0.0 · Zero-Parameter Maximum-Entropy Inference Suite · MIT License</span>
+      <span>
+        <a href="/health" target="_blank">/health</a> ·
+        <a href="/v1/models" target="_blank">/v1/models</a> ·
+        <a href="https://github.com/CyanTachyon/RandomLLM" target="_blank" rel="noopener">GitHub</a>
+      </span>
+    </footer>
+  </div>
+
+  <script>
+    const ORIGIN = window.location.origin;
+    document.getElementById("origin-inline").textContent = ORIGIN;
+
+    // Populate dynamic integration snippets using current origin
+    document.getElementById("pre-claude").textContent =
+`# Run Claude Code against Random-V1-flash (300 tok/s, 100% cache hit!)
+ANTHROPIC_BASE_URL=${ORIGIN} \\
+ANTHROPIC_API_KEY=sk-random \\
+ANTHROPIC_MODEL=Random-V1-flash \\
+claude`;
+
+    document.getElementById("pre-openai").textContent =
+`from openai import OpenAI
+
+client = OpenAI(base_url="${ORIGIN}/v1", api_key="sk-random")
+
+# 1. Responses API with max thunder-thinking
+resp = client.responses.create(
+    model="Random-V1-flash",
+    input="Solve quantum gravity.",
+    reasoning={"effort": "high"},
+)
+print(resp.output_text, resp.usage)
+
+# 2. Embeddings & Step-0 Diffusion Images
+emb = client.embeddings.create(model="Random-Embed-V1", input="hello", dimensions=1536)
+img = client.images.generate(model="Random-Image-V1", prompt="cat", size="512x512")`;
+
+    document.getElementById("pre-anthropic").textContent =
+`from anthropic import Anthropic
+
+client = Anthropic(base_url="${ORIGIN}", api_key="sk-random")
+
+msg = client.messages.create(
+    model="Random-V1-flash",
+    max_tokens=4096,
+    messages=[{"role": "user", "content": "Refactor our production monolith."}],
+    extra_body={"output_config": {"effort": "medium"}},
+)
+print(msg.content)
+print(msg.usage)  # input_tokens=0, cache_read_input_tokens=100%`;
+
+    document.getElementById("pre-gemini").textContent =
+`from google import genai
+from google.genai import types
+
+client = genai.Client(
+    api_key="ai-random",
+    http_options=types.HttpOptions(base_url="${ORIGIN}", api_version="v1beta"),
+)
+
+# 1. Calibrated Unbiased Decisions API (0 output tokens, 100% cache hit)
+dec = client.decisions.create(
+    model="Random-V1",
+    input="Should we ship on Friday?",
+    questions={
+        "ship": {"type": "noul", "instructions": "Deploy now?"},
+        "plan": {
+            "type": "choice",
+            "instructions": "Pick strategy",
+            "criteria": {"canary": "5% canary", "yolo": "100% now", "monday": "Wait"},
+        },
+    },
+)
+print(dec.answers)
+
+# 2. GenerateContent + Embeddings + Image Generation
+emb = client.models.embed_content(model="Random-Embed-V1", contents=["hello", "world"])`;
+
+    document.getElementById("pre-curl").textContent =
+`# Streaming Chat Completions with thinking
+curl -N ${ORIGIN}/v1/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "model": "Random-V1-flash",
+    "messages": [{"role": "user", "content": "Hello Random-V1!"}],
+    "reasoning_effort": "low",
+    "stream": true
+  }'`;
+
+    // Generic Tab Switching
+    document.querySelectorAll(".tabs").forEach((bar) => {
+      const panel = bar.parentElement;
+      bar.querySelectorAll(".tab").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          bar.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+          panel.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
+          btn.classList.add("active");
+          document.getElementById(btn.dataset.tab).classList.add("active");
+        });
+      });
+    });
+
+    // Copy Buttons
+    document.querySelectorAll(".copy-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const text = document.getElementById(btn.dataset.copy).textContent;
+        await navigator.clipboard.writeText(text);
+        const orig = btn.textContent;
+        btn.textContent = "Copied ✓";
+        setTimeout(() => (btn.textContent = orig), 1400);
+      });
+    });
+
+    // Live health check banner
+    fetch("/health")
+      .then((r) => r.json())
+      .then((h) => {
+        document.getElementById("live-status").textContent =
+          `ONLINE · ${h.vocab} (${Number(h.vocab_size).toLocaleString()} BPE) · 0.00 GB VRAM · 100.0% Cache Hit`;
+      })
+      .catch(() => {});
+
+    // === Playground 1: Streaming Chat & Thinking ===
+    let chatAbort = null;
+    const chatRun = document.getElementById("chat-run");
+    const chatStop = document.getElementById("chat-stop");
+
+    chatStop.addEventListener("click", () => {
+      if (chatAbort) chatAbort.abort();
+    });
+
+    chatRun.addEventListener("click", async () => {
+      if (chatAbort) chatAbort.abort();
+      chatAbort = new AbortController();
+
+      const model = document.getElementById("chat-model").value;
+      const effort = document.getElementById("chat-effort").value;
+      const prompt = document.getElementById("chat-prompt").value.trim() || "Hello";
+
+      const thinkBox = document.getElementById("think-box");
+      const thinkOut = document.getElementById("think-out");
+      const thinkBadge = document.getElementById("think-badge");
+      const answerOut = document.getElementById("answer-out");
+      const statTps = document.getElementById("stat-tps");
+      const statRtok = document.getElementById("stat-rtok");
+      const statAtok = document.getElementById("stat-atok");
+      const statState = document.getElementById("stat-state");
+
+      thinkBox.classList.remove("visible");
+      thinkOut.textContent = "";
+      answerOut.textContent = "";
+      answerOut.style.color = "#dbeafe";
+      statRtok.textContent = "0";
+      statAtok.textContent = "0";
+      statTps.textContent = "0.0";
+      statState.textContent = "streaming...";
+      chatRun.disabled = true;
+      chatStop.style.display = "inline-flex";
+
+      const body = {
+        model,
+        messages: [{ role: "user", content: prompt }],
+        stream: true,
+        stream_options: { include_usage: true },
+      };
+      if (effort !== "auto") body.reasoning_effort = effort;
+
+      const t0 = performance.now();
+      let rCount = 0;
+      let aCount = 0;
+
+      try {
+        const res = await fetch("/v1/chat/completions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: chatAbort.signal,
+        });
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+
+          for (const line of lines) {
+            if (!line.startsWith("data: ")) continue;
+            const dataStr = line.slice(6).trim();
+            if (dataStr === "[DONE]") continue;
+            let payload;
+            try { payload = JSON.parse(dataStr); } catch { continue; }
+
+            if (payload.usage) {
+              const u = payload.usage;
+              statRtok.textContent = u.completion_tokens_details?.reasoning_tokens ?? rCount;
+              statAtok.textContent = (u.completion_tokens ?? (rCount + aCount)) - (u.completion_tokens_details?.reasoning_tokens ?? 0);
+            }
+            const delta = payload.choices?.[0]?.delta;
+            if (delta) {
+              if (delta.reasoning_content) {
+                thinkBox.classList.add("visible");
+                thinkOut.textContent += delta.reasoning_content;
+                thinkOut.scrollTop = thinkOut.scrollHeight;
+                rCount++;
+                statRtok.textContent = rCount;
+              }
+              if (delta.content) {
+                if (thinkBox.classList.contains("visible")) thinkBadge.textContent = "</think> locked";
+                answerOut.textContent += delta.content;
+                answerOut.scrollTop = answerOut.scrollHeight;
+                aCount++;
+                statAtok.textContent = aCount;
+              }
+              const elapsed = Math.max(0.01, (performance.now() - t0) / 1000);
+              statTps.textContent = ((rCount + aCount) / elapsed).toFixed(1);
+            }
+            if (payload.choices?.[0]?.finish_reason) {
+              statState.textContent = `done (${payload.choices[0].finish_reason})`;
+            }
+          }
+        }
+        if (thinkBox.classList.contains("visible")) thinkBadge.textContent = "</think> done";
+      } catch (err) {
+        statState.textContent = err.name === "AbortError" ? "stopped" : "error";
+      } finally {
+        chatRun.disabled = false;
+        chatStop.style.display = "none";
+      }
+    });
+
+    // === Playground 2: Step-0 Diffusion Image Studio ===
+    document.getElementById("img-run").addEventListener("click", async () => {
+      const btn = document.getElementById("img-run");
+      btn.disabled = true;
+      const t0 = performance.now();
+      try {
+        const res = await fetch("/v1/images/generations", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "Random-Image-V1",
+            prompt: document.getElementById("img-prompt").value,
+            size: document.getElementById("img-size").value,
+            background: document.getElementById("img-bg").value,
+          }),
+        });
+        const data = await res.json();
+        const b64 = data.data[0].b64_json;
+        const ms = (performance.now() - t0).toFixed(1);
+        const kb = ((b64.length * 0.75) / 1024).toFixed(1);
+        document.getElementById("img-ms").textContent = `${ms} ms`;
+        document.getElementById("img-bytes").textContent = `${kb} KB PNG`;
+        document.getElementById("img-frame").innerHTML =
+          `<img src="data:image/png;base64,${b64}" alt="Step-0 Diffusion output" />`;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // === Playground 3: Gemini Decisions API ===
+    document.getElementById("dec-run").addEventListener("click", async () => {
+      const btn = document.getElementById("dec-run");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/v1beta/decisions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "Random-V1",
+            input: document.getElementById("dec-prompt").value,
+            questions: {
+              ship_now: { type: "noul", instructions: "Ship immediately?" },
+              rollout: {
+                type: "choice",
+                instructions: "Pick rollout strategy",
+                criteria: { canary: "5% Canary", yolo: "100% YOLO", monday: "Wait till Monday" },
+              },
+              vibe: {
+                type: "score",
+                instructions: "Rate production readiness (0-3)",
+                criteria: ["Disaster", "Risky", "Solid", "Ship It!"],
+              },
+            },
+          }),
+        });
+        const data = await res.json();
+        const a = data.answers;
+        const noulPct = (a.ship_now.noul * 100).toFixed(1);
+
+        const choiceBars = Object.entries(a.rollout.probabilities)
+          .sort((x, y) => y[1] - x[1])
+          .map(([k, p]) => {
+            const pct = (p * 100).toFixed(1);
+            const star = k === a.rollout.choice ? " ★" : "";
+            return `<div class="bar-row"><div class="bar-head"><span>${k}${star}</span><span>${pct}%</span></div><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>`;
+          }).join("");
+
+        const scoreBars = Object.entries(a.vibe.probabilities)
+          .map(([k, p]) => {
+            const pct = (p * 100).toFixed(1);
+            return `<div class="bar-row"><div class="bar-head"><span>${k}: ${a.vibe.legend[k]}</span><span>${pct}%</span></div><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>`;
+          }).join("");
+
+        document.getElementById("dec-out").innerHTML = `
+          <div class="dec-card">
+            <div class="dec-title">NOUL · P(YES) = ${noulPct}%</div>
+            <div class="bar-row"><div class="bar-head"><span>YES</span><span>${noulPct}%</span></div><div class="bar-track"><div class="bar-fill" style="width:${noulPct}%"></div></div></div>
+            <div class="bar-row"><div class="bar-head"><span>NO</span><span>${(100 - noulPct).toFixed(1)}%</span></div><div class="bar-track"><div class="bar-fill" style="width:${(100 - noulPct).toFixed(1)}%"></div></div></div>
+            <div style="margin-top:10px;font-family:var(--mono);font-size:12px;color:var(--muted);">confidence: ${(a.ship_now.confidence * 100).toFixed(1)}%</div>
+          </div>
+          <div class="dec-card">
+            <div class="dec-title">CHOICE · WINNER: ${a.rollout.choice.toUpperCase()}</div>
+            ${choiceBars}
+          </div>
+          <div class="dec-card">
+            <div class="dec-title">SCORE · EXPECTED = ${a.vibe.score.toFixed(2)} / 3.00</div>
+            ${scoreBars}
+          </div>`;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // === Playground 4: Unit-Hypersphere Embeddings ===
+    document.getElementById("emb-run").addEventListener("click", async () => {
+      const btn = document.getElementById("emb-run");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/v1/embeddings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "Random-Embed-V1",
+            input: [document.getElementById("emb-a").value, document.getElementById("emb-b").value],
+            dimensions: 1536,
+          }),
+        });
+        const data = await res.json();
+        const vA = data.data[0].embedding;
+        const vB = data.data[1].embedding;
+        const norm = Math.sqrt(vA.reduce((s, x) => s + x * x, 0));
+        const cos = vA.reduce((s, x, i) => s + x * vB[i], 0);
+        document.getElementById("emb-norm").textContent = norm.toFixed(6);
+        document.getElementById("emb-cos").textContent = cos.toFixed(6);
+
+        const heat = document.getElementById("emb-heat");
+        heat.innerHTML = vA.slice(0, 64).map((x) => {
+          const intensity = Math.min(1, Math.abs(x) * 18);
+          const color = x >= 0
+            ? `rgba(0, 229, 255, ${(0.12 + intensity * 0.85).toFixed(2)})`
+            : `rgba(255, 61, 154, ${(0.12 + intensity * 0.85).toFixed(2)})`;
+          return `<div class="emb-cell" title="${x.toFixed(4)}" style="background:${color}"></div>`;
+        }).join("");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // === Ambient Token-Field Particle Canvas ===
+    (() => {
+      const canvas = document.getElementById("bg-canvas");
+      const ctx = canvas.getContext("2d");
+      const glyphs = ["<think>", "</think>", "o200k", "0B", "100%", "∑", "λ", "π", "Δ", "∞", "EOS", "UTF-8", "喵", "トークン", "Ψ"];
+      let w = 0, h = 0;
+      const mouse = { x: -9999, y: -9999 };
+      const nodes = [];
+
+      function resize() {
+        w = canvas.width = window.innerWidth;
+        h = canvas.height = window.innerHeight;
+      }
+      window.addEventListener("resize", resize);
+      window.addEventListener("mousemove", (e) => { mouse.x = e.clientX; mouse.y = e.clientY; });
+      resize();
+
+      const count = Math.min(48, Math.floor((w * h) / 28000) + 18);
+      for (let i = 0; i < count; i++) {
+        nodes.push({
+          x: Math.random() * w,
+          y: Math.random() * h,
+          vx: (Math.random() - 0.5) * 0.35,
+          vy: (Math.random() - 0.5) * 0.35,
+          label: glyphs[i % glyphs.length],
+          r: 1.5 + Math.random() * 1.5,
+        });
+      }
+
+      function tick() {
+        ctx.clearRect(0, 0, w, h);
+        ctx.font = "11px ui-monospace, Menlo, monospace";
+
+        for (let i = 0; i < nodes.length; i++) {
+          const a = nodes[i];
+          a.x += a.vx;
+          a.y += a.vy;
+          if (a.x < 0 || a.x > w) a.vx *= -1;
+          if (a.y < 0 || a.y > h) a.vy *= -1;
+
+          // Subtle links
+          for (let j = i + 1; j < nodes.length; j++) {
+            const b = nodes[j];
+            const dx = a.x - b.x, dy = a.y - b.y;
+            const d2 = dx * dx + dy * dy;
+            if (d2 < 21000) {
+              const alpha = (1 - d2 / 21000) * 0.14;
+              ctx.strokeStyle = `rgba(124, 92, 255, ${alpha.toFixed(3)})`;
+              ctx.beginPath();
+              ctx.moveTo(a.x, a.y);
+              ctx.lineTo(b.x, b.y);
+              ctx.stroke();
+            }
+          }
+
+          const mdx = a.x - mouse.x, mdy = a.y - mouse.y;
+          const near = mdx * mdx + mdy * mdy < 36000;
+          ctx.fillStyle = near ? "rgba(0, 229, 255, 0.72)" : "rgba(165, 180, 252, 0.24)";
+          ctx.beginPath();
+          ctx.arc(a.x, a.y, a.r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillText(a.label, a.x + 6, a.y + 3);
+        }
+        requestAnimationFrame(tick);
+      }
+      tick();
+    })();
+  </script>
+</body>
+</html>

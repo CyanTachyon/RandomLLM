@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import __version__
 from .anthropic_api import (
@@ -65,6 +66,12 @@ def create_app(settings: ServerSettings | None = None, vocab: Vocab | None = Non
     )
     app.state.settings = cfg
     app.state.vocab = loaded_vocab
+
+    _landing_html = (Path(__file__).parent / "landing.html").read_text(encoding="utf-8")
+
+    @app.get("/", include_in_schema=False)
+    async def landing() -> HTMLResponse:
+        return HTMLResponse(_landing_html)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:

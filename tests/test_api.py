@@ -1512,3 +1512,12 @@ def test_gemini_sdk_embed_and_image_generation(client: TestClient, gemini_client
     assert len(preds) == 2
     pw, ph, _, _ = _parse_png_header(base64.b64decode(preds[0]["bytesBase64Encoded"]))
     assert (pw, ph) == (1344, 768)
+
+
+def test_landing_page_serves_html(client: TestClient):
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "text/html" in r.headers["content-type"]
+    assert "Random-V1" in r.text
+    assert "Random-Embed-V1" in r.text
+    assert "Random-Image-V1" in r.text
