@@ -19,7 +19,7 @@
 
 ## Overview
 
-**RandomLLM** introduces the **Random-V1** family (`Random-V1` and `Random-V1-flash`), an open-source, zero-parameter inference engine that replaces autoregressive neural next-token prediction with mathematically pure **uniform maximum-entropy sampling** over real frontier BPE vocabularies.
+**RandomLLM** introduces the **Random-V1** multimodal family (`Random-V1`, `Random-V1-flash`, `Random-Embed-V1`, and `Random-Image-V1`), an open-source, zero-parameter inference engine that replaces autoregressive neural next-token prediction with mathematically pure **uniform maximum-entropy sampling** over real frontier BPE vocabularies.
 
 Designed as a drop-in, production-grade serving stack for **OpenAI** (Chat Completions & Responses), **Anthropic** (Messages API & Claude Code), and **Google Gemini** (`generateContent`, `streamGenerateContent`, & **Decisions API**), RandomLLM achieves:
 
@@ -28,6 +28,8 @@ Designed as a drop-in, production-grade serving stack for **OpenAI** (Chat Compl
 - **Native Test-Time Compute Scaling**: stochastic adaptive thinking (50% default activation) and a 6-tier reasoning effort spectrum (`minimal` → `max`) capable of sustained **30,000+ token reasoning traces**.
 - **Agentic Multi-Turn Tool Calling & Structured Outputs**: generates 100% JSON-Schema-valid random arguments across all three protocols, with turn-decaying invocation probability $p(r) = p_0 \cdot \gamma^r$ that naturally drives multi-turn agent loops without infinite recursion.
 - **Provably Unbiased Closed-Ended Decisions**: exact $1/K$ fairness on the Gemini Decisions API (`noul`, `choice`, `score`) via uniform Dirichlet simplex sampling.
+- **Deterministic Unit-Hypersphere Embeddings (`Random-Embed-V1`)**: zero-parameter L2-normalized isotropic embeddings (exact `1.0` self-similarity, near-orthogonal separation for distinct texts) for OpenAI `/v1/embeddings` and Gemini `:embedContent` / `:batchEmbedContents`.
+- **Step-0 Diffusion Image Generation (`Random-Image-V1`)**: skips all denoising steps to preserve 100% pure uniform pixel entropy — synthesizes standard RGB/RGBA PNGs in milliseconds with zero external image libraries.
 
 > *Note: RandomLLM is a faithfully engineered satirical / protocol-testing / load-testing mock LLM server. Every wire schema, SSE lifecycle, token counter, and SDK integration is 100% real and verified against the official OpenAI, Anthropic, and Google GenAI Python SDKs.*
 
@@ -35,10 +37,12 @@ Designed as a drop-in, production-grade serving stack for **OpenAI** (Chat Compl
 
 ## Model Family
 
-| Model | Active / Total Params | Vocabulary | Context Window | Max Output | Default Streaming TPS | Prompt Cache Hit | Thinking Support |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Random-V1`** | 0B / 0B | `o200k_harmony` (199,998 BPE) | 1,048,576 | 65,536 | **60 tok/s** | **100.0%** | Adaptive (50%) + 6-tier effort |
-| **`Random-V1-flash`** | 0B / 0B | `o200k_harmony` (199,998 BPE) | 1,048,576 | 65,536 | **300 tok/s** (5x) | **100.0%** | Adaptive (50%) + 6-tier effort |
+| Model | Active / Total Params | Modality / Output | Context / Resolution | Throughput / Cost | Highlights |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`Random-V1`** | 0B / 0B | Text, Thinking, Tools, JSON, Decisions | 1M ctx / 64K out (`o200k_harmony`) | **60 tok/s**, 100% cache hit | Adaptive (50%) + 6-tier effort (`minimal` → `max`) |
+| **`Random-V1-flash`** | 0B / 0B | Text, Thinking, Tools, JSON, Decisions | 1M ctx / 64K out (`o200k_harmony`) | **300 tok/s** (5x), 100% cache hit | High-throughput thunder-thinking |
+| **`Random-Embed-V1`** | 0B / 0B | Embeddings (`float` / `base64`) | Configurable `1–8192` dims (default `1536`) | O(d) CPU | Exact `1.0` self-cosine; isotropic orthogonal separation |
+| **`Random-Image-V1`** | 0B / 0B | Images (RGB / transparent RGBA PNG) | Arbitrary `WxH` up to `2048x2048` | <10 ms / image | **Step-0 Diffusion** (0 denoising steps, pure stdlib PNG) |
 
 Custom vocabularies (including `o200k_base`, `cl100k_base`, or any HuggingFace `tokenizer.json` from DeepSeek, Qwen, Llama, etc.) can be loaded at launch via `--vocab`.
 
@@ -91,18 +95,25 @@ Every tool argument payload and structured output (`response_format`, `text.form
 ### 7. Unbiased Simplex Decisions (`POST /v1beta/decisions`)
 For closed-ended evaluation (`noul`, `choice`, `score`), RandomLLM samples normalized probability vectors directly from the uniform simplex $\text{Dirichlet}(1, \dots, 1)$, guaranteeing exact $1/K$ symmetry across all $K$ options with calibrated `confidence`, expected `score`, and **0 output tokens**.
 
+### 8. Zero-Parameter Hypersphere Embeddings (`Random-Embed-V1`)
+Inputs are deterministically seeded via SHA-256 into independent $\mathcal{N}(0, 1)$ draws and projected onto the unit sphere $S^{d-1}$ ($\|v\|_2 = 1$). Identical inputs always yield exact cosine similarity `1.0000`, while distinct inputs are nearly orthogonal with $\mathbb{E}[\cos] = 0$ and $\sigma \approx 1/\sqrt{d}$ — drop-in compatible with vector databases and RAG pipelines.
+
+### 9. Step-0 Diffusion Image Synthesis (`Random-Image-V1`)
+Rather than spending GPU hours removing Gaussian noise, `Random-Image-V1` delivers the pristine **Step-0 prior** directly as standards-compliant RGB or transparent RGBA PNGs via pure Python stdlib (`struct` + `zlib`), compatible with OpenAI `/v1/images/generations`, Gemini `generateContent` (`responseModalities: ["IMAGE"]`), and `:predict`.
+
 ---
 
 ## Benchmarks
 
-| Benchmark / Metric | Random-V1 | Notes |
+| Benchmark / Metric | RandomLLM Suite | Notes |
 | :--- | :---: | :--- |
 | **Prompt Cache Hit Rate** | **100.00%** | Exact across OpenAI, Anthropic, and Gemini |
 | **GPU VRAM Footprint** | **0.00 GB** | Zero weights; pure CPU O(1) sampling |
+| **Embedding Self-Recall@1** | **100.00%** | Deterministic unit-hypersphere hashing (`cos = 1.0`) |
+| **Diffusion Denoising Steps** | **0 steps** | Step-0 Diffusion SOTA latency (<10 ms @ 1024x1024) |
 | **Binary Decision Calibration (`noul`)** | **50.00%** | Maximum entropy, zero confirmation bias |
-| **4-Way Multiple Choice (Decisions API)** | **25.00%** | Exact analytical expectation ($\text{Dirichlet}(1^4)$) |
-| **10-Way Multiple Choice (Decisions API)** | **10.00%** | Exact analytical expectation ($\text{Dirichlet}(1^{10})$) |
-| **Protocol Conformance Suite** | **32 / 32** | Verified with official OpenAI, Anthropic, & Google GenAI SDKs |
+| **4-Way / 10-Way MCQ (Decisions API)** | **25.00% / 10.00%** | Exact analytical expectation ($\text{Dirichlet}(1^K)$) |
+| **Protocol Conformance Suite** | **35 / 35** | Verified with official OpenAI, Anthropic, & Google GenAI SDKs |
 
 ---
 
@@ -110,9 +121,9 @@ For closed-ended evaluation (`noul`, `choice`, `score`), RandomLLM samples norma
 
 | Provider | Endpoints | Streaming | Thinking / Tools / Structured Output |
 | :--- | :--- | :---: | :--- |
-| **OpenAI** | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses` | SSE | `reasoning_effort`, `reasoning.effort`, `tools`/`tool_choice`, `response_format` / `text.format` |
+| **OpenAI** | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/embeddings`, `POST /v1/images/generations` | SSE | `reasoning_effort`, `reasoning.effort`, `tools`/`tool_choice`, `response_format` / `text.format`, `dimensions`, `size`/`background` |
 | **Anthropic** | `GET /v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens` | SSE | `thinking`, `output_config.effort`, `tools`/`tool_choice` (`tool_use`), `output_config.format` |
-| **Google Gemini** | `GET /v1beta/models`, `POST /v1beta/models/{m}:generateContent`, `:streamGenerateContent`, `:countTokens`, `POST /v1beta/decisions` | SSE & JSON Array | `thinkingConfig`, `functionDeclarations`/`toolConfig`, `responseMimeType`/`responseSchema` |
+| **Google Gemini** | `GET /v1beta/models`, `:generateContent`, `:streamGenerateContent`, `:countTokens`, `:embedContent`, `:batchEmbedContents`, `:predict`, `POST /v1beta/decisions` | SSE & JSON Array | `thinkingConfig`, `functionDeclarations`/`toolConfig`, `responseSchema`, `responseModalities: ["IMAGE"]`, `outputDimensionality` |
 
 ---
 

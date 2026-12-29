@@ -14,6 +14,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .common import (
     BUILTIN_MODEL_IDS,
     BUILTIN_MODEL_MAP,
+    EMBED_MODEL,
+    IMAGE_MODEL,
     ServerSettings,
     TokenPacer,
     ToolChoiceSpec,
@@ -27,6 +29,12 @@ from .common import (
     resolve_thinking,
     sse_data,
 )
+from .media_gen import (
+    DEFAULT_EMBEDDING_DIM,
+    generate_embedding,
+    generate_noise_png,
+    parse_image_size,
+)
 from .sampler import (
     EventKind,
     GenerationEvent,
@@ -38,19 +46,24 @@ from .vocab import Vocab
 
 
 def _gemini_model_info(model_id: str, max_output_tokens: int) -> dict[str, Any]:
+    if model_id.lower() == EMBED_MODEL.lower():
+        methods = ["embedContent", "batchEmbedContents", "countTokens"]
+        thinking = False
+    elif model_id.lower() == IMAGE_MODEL.lower():
+        methods = ["generateContent", "streamGenerateContent", "predict", "countTokens"]
+        thinking = False
+    else:
+        methods = ["generateContent", "streamGenerateContent", "countTokens"]
+        thinking = True
     return {
         "name": f"models/{model_id}",
         "displayName": model_id,
-        "description": "Random Token LLM with uniform BPE sampling and 100% cache hit rate.",
+        "description": "RandomLLM zero-parameter maximum-entropy model with 100% cache hit rate.",
         "version": "1.0",
         "inputTokenLimit": 1_048_576,
         "outputTokenLimit": max_output_tokens,
-        "supportedGenerationMethods": [
-            "generateContent",
-            "streamGenerateContent",
-            "countTokens",
-        ],
-        "thinking": True,
+        "supportedGenerationMethods": methods,
+        "thinking": thinking,
     }
 
 
@@ -172,6 +185,27 @@ def _parse_gemini_structured_output(gen_cfg: dict[str, Any]) -> StructuredOutput
     if schema_dict is not None:
         return StructuredOutputSpec(mode="json_schema", schema=schema_dict)
     return None
+
+
+def _wants_image_output(model_id: str, gen_cfg: dict[str, Any]) -> tuple[bool, bool]:
+    """Return (wants_image, wants_text) from Gemini responseModalities or model name."""
+    raw_mods = gen_cfg.get("responseModalities") or gen_cfg.get("response_modalities")
+    if isinstance(raw_mods, list) and raw_mods:
+        mods = {str(m).strip().upper() for m in raw_mods}
+        return ("IMAGE" in mods, "TEXT" in mods)
+    if model_id.lower() == IMAGE_MODEL.lower():
+        return (True, False)
+    return (False, True)
+
+
+def _gemini_image_size(gen_cfg: dict[str, Any]) -> tuple[int, int]:
+    img_cfg = gen_cfg.get("imageConfig") or gen_cfg.get("image_config")
+    aspect = (
+        img_cfg.get("aspectRatio") or img_cfg.get("aspect_ratio")
+        if isinstance(img_cfg, dict)
+        else None
+    )
+    return parse_image_size(aspect_ratio=aspect)
 
 
 def _gemini_function_call_part(ev: GenerationEvent, with_thought_sig: bool) -> dict[str, Any]:
@@ -321,6 +355,46 @@ def build_google_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
                 }
             )
 
+        if action == "embedContent":
+            text = extract_text(body.get("content") or body.get("contents"))
+            dim = parse_int(
+                body.get("outputDimensionality") or body.get("output_dimensionality"),
+                DEFAULT_EMBEDDING_DIM,
+            )
+            seed = parse_optional_int(body.get("seed"))
+            return JSONResponse({"embedding": {"values": generate_embedding(text, dimensions=dim, seed=seed)}})
+
+        if action == "batchEmbedContents":
+            reqs = body.get("requests")
+            if not isinstance(reqs, list):
+                reqs = []
+            embeddings = []
+            for req in reqs:
+                if not isinstance(req, dict):
+                    continue
+                text = extract_text(req.get("content") or req.get("contents"))
+                dim = parse_int(
+                    req.get("outputDimensionality") or req.get("output_dimensionality"),
+                    DEFAULT_EMBEDDING_DIM,
+                )
+                seed = parse_optional_int(req.get("seed") if "seed" in req else body.get("seed"))
+                embeddings.append({"values": generate_embedding(text, dimensions=dim, seed=seed)})
+            return JSONResponse({"embeddings": embeddings})
+
+        if action == "predict":
+            params = body.get("parameters") if isinstance(body.get("parameters"), dict) else {}
+            n = min(10, parse_int(params.get("sampleCount") or params.get("sample_count"), 1))
+            width, height = parse_image_size(
+                aspect_ratio=params.get("aspectRatio") or params.get("aspect_ratio")
+            )
+            seed = parse_optional_int(params.get("seed") if "seed" in params else body.get("seed"))
+            preds = []
+            for idx in range(n):
+                img_seed = (seed + idx) if seed is not None else None
+                b64 = base64.b64encode(generate_noise_png(width, height, seed=img_seed)).decode("ascii")
+                preds.append({"bytesBase64Encoded": b64, "mimeType": "image/png"})
+            return JSONResponse({"predictions": preds})
+
         if action not in ("generateContent", "streamGenerateContent"):
             return JSONResponse(
                 status_code=404,
@@ -343,6 +417,58 @@ def build_google_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
         seed = parse_optional_int(
             gen_cfg.get("seed") if "seed" in gen_cfg else body.get("seed")
         )
+        response_id = new_id("gem")
+
+        wants_image, wants_text = _wants_image_output(model_id, gen_cfg)
+        if wants_image:
+            width, height = _gemini_image_size(gen_cfg)
+            png_bytes = generate_noise_png(width, height, seed=seed)
+            img_part = {
+                "inlineData": {
+                    "mimeType": "image/png",
+                    "data": base64.b64encode(png_bytes).decode("ascii"),
+                }
+            }
+            parts: list[dict[str, Any]] = []
+            text_tokens = 0
+            if wants_text:
+                text_sampling = SamplingConfig(
+                    enable_thinking=False,
+                    max_tokens=min(max_tokens, 256),
+                    eos_scale=40.0,
+                    seed=seed,
+                )
+                text_buf: list[str] = []
+                for ev in generate_stream(vocab, text_sampling):
+                    if ev.kind == EventKind.TEXT:
+                        text_buf.append(ev.text)
+                    elif ev.kind == EventKind.DONE:
+                        text_tokens = ev.answer_tokens
+                if text_buf:
+                    parts.append({"text": "".join(text_buf)})
+            parts.append(img_part)
+
+            done_ev = GenerationEvent(kind=EventKind.DONE, finish_reason="stop", answer_tokens=text_tokens + 1024)
+            chunk = _gemini_chunk(
+                response_id=response_id,
+                model_id=model_id,
+                parts=parts,
+                finish_reason="STOP",
+                usage=_gemini_usage(prompt_tokens, done_ev),
+            )
+            if action == "generateContent":
+                return JSONResponse(chunk)
+            if request.query_params.get("alt") == "sse":
+                return StreamingResponse(
+                    iter([sse_data(chunk)]),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                )
+            return StreamingResponse(
+                iter([json.dumps([chunk], ensure_ascii=False)]),
+                media_type="application/json",
+            )
+
         include_thoughts = _include_thoughts(body)
         enable_thinking, think_scale, eos_scale, _ = resolve_thinking(body, cfg, seed)
 
@@ -369,7 +495,6 @@ def build_google_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
             planned_tool_calls=planned_tools,
             structured_output=None if planned_tools else structured,
         )
-        response_id = new_id("gem")
 
         if action == "generateContent":
             think_parts: list[str] = []

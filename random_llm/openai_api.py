@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import time
 from typing import Any, AsyncIterator, Iterator
 
@@ -10,6 +11,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .common import (
     DEFAULT_MODEL,
+    EMBED_MODEL,
+    IMAGE_MODEL,
     ServerSettings,
     ThinkFormat,
     TokenPacer,
@@ -24,6 +27,13 @@ from .common import (
     resolve_thinking,
     sse_data,
     sse_event,
+)
+from .media_gen import (
+    DEFAULT_EMBEDDING_DIM,
+    encode_embedding_base64,
+    generate_embedding,
+    generate_noise_png,
+    parse_image_size,
 )
 from .sampler import (
     EventKind,
@@ -707,6 +717,97 @@ def build_openai_router(cfg: ServerSettings, vocab: Vocab) -> APIRouter:
             stream_responses(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @router.post("/v1/embeddings")
+    @router.post("/embeddings")
+    async def create_embeddings(request: Request) -> Any:
+        body: dict[str, Any] = await request.json()
+        model = str(body.get("model") or EMBED_MODEL)
+        raw_input = body.get("input")
+        dimensions = parse_int(body.get("dimensions"), DEFAULT_EMBEDDING_DIM)
+        encoding_format = str(body.get("encoding_format") or "float").strip().lower()
+        seed = parse_optional_int(body.get("seed"))
+
+        # Normalize OpenAI embedding input: str | list[str] | list[int] | list[list[int]]
+        if isinstance(raw_input, str):
+            items = [raw_input]
+        elif isinstance(raw_input, list):
+            if not raw_input:
+                items = [""]
+            elif all(isinstance(x, int) for x in raw_input):
+                items = [" ".join(str(x) for x in raw_input)]
+            else:
+                items = [
+                    " ".join(str(t) for t in x) if isinstance(x, list) else str(x)
+                    for x in raw_input
+                ]
+        else:
+            items = [extract_text(raw_input)]
+
+        data = []
+        total_tokens = 0
+        for idx, text in enumerate(items):
+            total_tokens += vocab.count_tokens(text)
+            vec = generate_embedding(text, dimensions=dimensions, seed=seed)
+            emb_val: Any = encode_embedding_base64(vec) if encoding_format == "base64" else vec
+            data.append({"object": "embedding", "index": idx, "embedding": emb_val})
+
+        return JSONResponse(
+            {
+                "object": "list",
+                "data": data,
+                "model": model,
+                "usage": {
+                    "prompt_tokens": total_tokens,
+                    "total_tokens": total_tokens,
+                },
+            }
+        )
+
+    @router.post("/v1/images/generations")
+    @router.post("/images/generations")
+    async def create_image(request: Request) -> Any:
+        body: dict[str, Any] = await request.json()
+        model = str(body.get("model") or IMAGE_MODEL)
+        prompt = str(body.get("prompt") or "")
+        n = min(10, parse_int(body.get("n"), 1))
+        width, height = parse_image_size(body.get("size"))
+        alpha = str(body.get("background") or "").strip().lower() == "transparent"
+        response_format = str(body.get("response_format") or "b64_json").strip().lower()
+        seed = parse_optional_int(body.get("seed"))
+
+        data = []
+        for idx in range(n):
+            img_seed = (seed + idx) if seed is not None else None
+            png_bytes = generate_noise_png(width, height, alpha=alpha, seed=img_seed)
+            b64 = base64.b64encode(png_bytes).decode("ascii")
+            if response_format == "url":
+                data.append({"url": f"data:image/png;base64,{b64}", "revised_prompt": prompt})
+            else:
+                data.append({"b64_json": b64, "revised_prompt": prompt})
+
+        input_tokens = vocab.count_tokens(prompt)
+        # Approximate image output token accounting (~1k tokens per generated image)
+        output_tokens = n * 1024
+        return JSONResponse(
+            {
+                "created": int(time.time()),
+                "model": model,
+                "size": f"{width}x{height}",
+                "output_format": "png",
+                "background": "transparent" if alpha else "opaque",
+                "data": data,
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "input_tokens_details": {
+                        "text_tokens": input_tokens,
+                        "image_tokens": 0,
+                    },
+                    "output_tokens": output_tokens,
+                    "total_tokens": input_tokens + output_tokens,
+                },
+            }
         )
 
     return router

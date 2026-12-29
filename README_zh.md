@@ -19,7 +19,7 @@
 
 ## 概述
 
-**RandomLLM** 正式发布 **Random-V1** 系列模型（`Random-V1` 与 `Random-V1-flash`）——一款开源的零参数推理服务引擎，将传统神经网络自回归预测替换为在真实前沿 BPE 词表上的**纯均匀最大熵采样**。
+**RandomLLM** 正式发布 **Random-V1** 全模态模型家族（`Random-V1`、`Random-V1-flash`、`Random-Embed-V1` 与 `Random-Image-V1`）——一款开源的零参数推理服务引擎，将传统神经网络自回归预测替换为在真实前沿 BPE 词表上的**纯均匀最大熵采样**。
 
 作为开箱即用的生产级多协议服务栈，RandomLLM 单进程原生兼容 **OpenAI**（Chat Completions & Responses）、**Anthropic**（Messages API & **Claude Code**）以及 **Google Gemini**（`generateContent`、`streamGenerateContent` 与 **Decisions API**），核心特性包括：
 
@@ -28,6 +28,8 @@
 - **原生测试时扩展（Test-Time Compute Scaling）**：支持默认 50% 概率自适应思考，以及从 `minimal` 到 `max` 的 6 档思考强度，高强度下可输出 **30,000+ tokens 雷霆大思考**。
 - **多轮工具调用与结构化输出**：全三协议原生支持 Function Calling / Tool Use 与 JSON Schema 结构化输出；严格按 Schema 生成合法随机 JSON（字符串依然从真实词表抽卡），并通过轮次衰减概率 $p(r) = 0.85 \times 0.55^r$ 自然支持多轮 Agent 工具循环而不陷入死循环。
 - **严格无偏决策 API**：在 Gemini Decisions API（`noul`、`choice`、`score`）上基于均匀单纯形 $\text{Dirichlet}(1, \dots, 1)$ 采样，保证任意 $K$ 选一问题严格 $1/K$ 绝对公平。
+- **最大判别力零参数 Embedding（`Random-Embed-V1`）**：基于输入 SHA-256 在 $d$ 维单位超球面上确定性生成高斯单位向量（相同文本余弦相似度严格 = 1.0，不同文本天然近似正交），兼容 OpenAI `/v1/embeddings` 与 Gemini `:embedContent` / `:batchEmbedContents`。
+- **零步扩散生图（`Random-Image-V1`）**：**Step-0 Diffusion**，跳过全部去噪步骤保留 100% 原始像素先验，纯标准库毫秒级输出标准 RGB / 透明 RGBA PNG，兼容 OpenAI `/v1/images/generations`、Gemini `responseModalities: ["IMAGE"]` 与 `:predict`。
 
 > *注：RandomLLM 是一个严格遵循各大厂商线上协议规范的娱乐整活 / 客户端联调 / 压测 Mock 服务。所有接口结构、SSE 事件流、Token 计数与缓存字段均经过官方 OpenAI、Anthropic 与 Google GenAI Python SDK 的真实端到端测试验证。*
 
@@ -35,10 +37,12 @@
 
 ## 模型家族
 
-| 模型 | 激活 / 总参数量 | 词表 | 上下文窗口 | 最大输出 | 默认流式 TPS | 缓存命中率 | 思考能力 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Random-V1`** | 0B / 0B | `o200k_harmony`（199,998 BPE） | 1,048,576 | 65,536 | **60 tok/s** | **100.0%** | 默认 50% 随机 + 6 档思考强度 |
-| **`Random-V1-flash`** | 0B / 0B | `o200k_harmony`（199,998 BPE） | 1,048,576 | 65,536 | **300 tok/s**（5x） | **100.0%** | 默认 50% 随机 + 6 档思考强度 |
+| 模型 | 激活 / 总参数量 | 模态 / 能力 | 规格 | 速度 / 成本 | 核心特性 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`Random-V1`** | 0B / 0B | 文本、思考、工具、JSON、决策 | 1M 上下文 / 64K 输出（`o200k_harmony`） | **60 tok/s**，100% 缓存命中 | 默认 50% 随机思考 + 6 档强度（`minimal` → `max`） |
+| **`Random-V1-flash`** | 0B / 0B | 文本、思考、工具、JSON、决策 | 1M 上下文 / 64K 输出（`o200k_harmony`） | **300 tok/s**（5x），100% 缓存命中 | 5 倍极速雷霆大思考 |
+| **`Random-Embed-V1`** | 0B / 0B | 向量 Embedding（`float` / `base64`） | 可配 `1–8192` 维（默认 `1536`） | O(d) 纯 CPU | 同文本余弦 `1.0`，异文本近似正交 |
+| **`Random-Image-V1`** | 0B / 0B | 图像生成（RGB / 透明 RGBA PNG） | 任意 `WxH`（上限 `2048x2048`） | <10 ms / 张 | **Step-0 零步扩散**，零外部图像依赖 |
 
 支持通过 `--vocab` 参数切换其他 `tiktoken` 编码或任意 HuggingFace `tokenizer.json`（如 DeepSeek、Qwen 等）。
 
@@ -87,9 +91,9 @@ $$p(t) = \min\left(1,\; \frac{1}{V + 1} + \frac{2t}{L^2}\right)$$
 
 | 厂商协议 | 支持接口 | 流式 | 思考 / 工具调用 / 结构化输出 |
 | :--- | :--- | :---: | :--- |
-| **OpenAI** | `GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/responses` | SSE | `reasoning_effort`、`reasoning.effort`、`tools`/`tool_choice`、`response_format` / `text.format` |
-| **Anthropic** | `GET /v1/models`、`POST /v1/messages`、`POST /v1/messages/count_tokens` | SSE | `thinking`、`output_config.effort`、`tools`/`tool_choice`（`tool_use`）、`output_config.format` |
-| **Google Gemini** | `GET /v1beta/models`、`POST /v1beta/models/{m}:generateContent`、`:streamGenerateContent`、`:countTokens`、`POST /v1beta/decisions` | SSE & JSON 数组 | `thinkingConfig`、`functionDeclarations`/`toolConfig`、`responseMimeType`/`responseSchema` |
+| **OpenAI** | `GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/responses`、`POST /v1/embeddings`、`POST /v1/images/generations` | SSE | `reasoning_effort`、`tools`、`response_format`、`dimensions`、`size`/`background` |
+| **Anthropic** | `GET /v1/models`、`POST /v1/messages`、`POST /v1/messages/count_tokens` | SSE | `thinking`、`output_config.effort`、`tools`（`tool_use`）、`output_config.format` |
+| **Google Gemini** | `GET /v1beta/models`、`:generateContent`、`:streamGenerateContent`、`:countTokens`、`:embedContent`、`:batchEmbedContents`、`:predict`、`POST /v1beta/decisions` | SSE & JSON 数组 | `thinkingConfig`、`functionDeclarations`、`responseSchema`、`responseModalities: ["IMAGE"]` |
 
 ---
 

@@ -18,11 +18,13 @@ ThinkFormat = Literal["separate", "inline"]
 
 DEFAULT_MODEL = "Random-V1"
 FLASH_MODEL = "Random-V1-flash"
+EMBED_MODEL = "Random-Embed-V1"
+IMAGE_MODEL = "Random-Image-V1"
 FLASH_TPS_MULTIPLIER = 5.0
 MODEL_CREATED_UNIX = 1735689600
 MODEL_CREATED_ISO = "2025-01-01T00:00:00Z"
 
-BUILTIN_MODEL_IDS: tuple[str, ...] = (DEFAULT_MODEL, FLASH_MODEL)
+BUILTIN_MODEL_IDS: tuple[str, ...] = (DEFAULT_MODEL, FLASH_MODEL, EMBED_MODEL, IMAGE_MODEL)
 BUILTIN_MODELS: tuple[dict[str, Any], ...] = tuple(
     {
         "id": model_id,

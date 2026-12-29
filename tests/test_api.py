@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import math
 import socket
 import statistics
+import struct
 import threading
 import time
+import zlib
 from pathlib import Path
 
 import pytest
@@ -23,8 +27,11 @@ from openai.types.responses import ResponseStreamEvent
 from pydantic import BaseModel, Field, TypeAdapter
 
 from random_llm.app import (
+    BUILTIN_MODEL_IDS,
     DEFAULT_MODEL,
+    EMBED_MODEL,
     FLASH_MODEL,
+    IMAGE_MODEL,
     ServerSettings,
     _effective_tps,
     _resolve_thinking,
@@ -287,10 +294,10 @@ def test_models_list_and_404(client: TestClient):
         r = client.get(path)
         assert r.status_code == 200
         models = r.json()["data"]
-        assert [m["id"] for m in models] == [DEFAULT_MODEL, FLASH_MODEL]
+        assert [m["id"] for m in models] == list(BUILTIN_MODEL_IDS)
 
-    assert client.get(f"/v1/models/{DEFAULT_MODEL}").status_code == 200
-    assert client.get(f"/v1/models/{FLASH_MODEL}").status_code == 200
+    for mid in BUILTIN_MODEL_IDS:
+        assert client.get(f"/v1/models/{mid}").status_code == 200
     assert client.get("/v1/models/random-gpt").status_code == 404
 
 
@@ -423,9 +430,11 @@ def test_chat_random_thinking_when_flag_omitted(client: TestClient):
 
 def test_sdk_models_list_and_retrieve(sdk_client: OpenAI):
     models = list(sdk_client.models.list())
-    assert [m.id for m in models] == [DEFAULT_MODEL, FLASH_MODEL]
+    assert [m.id for m in models] == list(BUILTIN_MODEL_IDS)
     assert sdk_client.models.retrieve(DEFAULT_MODEL).id == DEFAULT_MODEL
     assert sdk_client.models.retrieve(FLASH_MODEL).id == FLASH_MODEL
+    assert sdk_client.models.retrieve(EMBED_MODEL).id == EMBED_MODEL
+    assert sdk_client.models.retrieve(IMAGE_MODEL).id == IMAGE_MODEL
     with pytest.raises(NotFoundError) as exc_info:
         sdk_client.models.retrieve("nonexistent-model")
     assert exc_info.value.code == "model_not_found"
@@ -562,7 +571,7 @@ def test_sdk_responses_non_stream_and_stream(sdk_client: OpenAI):
 
 def test_anthropic_sdk_models_and_count_tokens(anthropic_client: Anthropic):
     models = list(anthropic_client.models.list())
-    assert [m.id for m in models] == [DEFAULT_MODEL, FLASH_MODEL]
+    assert [m.id for m in models] == list(BUILTIN_MODEL_IDS)
     retrieved = anthropic_client.models.retrieve(DEFAULT_MODEL)
     assert retrieved.id == DEFAULT_MODEL
     assert retrieved.type == "model"
@@ -688,7 +697,7 @@ def test_gemini_json_array_stream_and_hidden_thoughts(client: TestClient):
 def test_gemini_sdk_models_and_count_tokens(gemini_client: genai.Client):
     models = list(gemini_client.models.list())
     names = [m.name for m in models]
-    assert names == [f"models/{DEFAULT_MODEL}", f"models/{FLASH_MODEL}"]
+    assert names == [f"models/{mid}" for mid in BUILTIN_MODEL_IDS]
 
     got = gemini_client.models.get(model=DEFAULT_MODEL)
     assert got.name == f"models/{DEFAULT_MODEL}"
@@ -1386,3 +1395,120 @@ def test_gemini_sdk_function_calling_and_structured_output(gemini_client: genai.
         ),
     )
     _TaskReport.model_validate_json(resp_json.text)
+
+
+# --- Random-Embed-V1 & Random-Image-V1 tests (OpenAI & Google GenAI SDKs) ---
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _parse_png_header(png: bytes) -> tuple[int, int, int, bytes]:
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    ihdr_len = struct.unpack(">I", png[8:12])[0]
+    assert png[12:16] == b"IHDR"
+    w, h, bit_depth, color_type = struct.unpack(">IIBB", png[16:26])
+    assert bit_depth == 8
+    pos = 8 + 4 + 4 + ihdr_len + 4
+    idat_len = struct.unpack(">I", png[pos : pos + 4])[0]
+    assert png[pos + 4 : pos + 8] == b"IDAT"
+    raw = zlib.decompress(png[pos + 8 : pos + 8 + idat_len])
+    return w, h, color_type, raw
+
+
+def test_openai_sdk_embeddings_unit_hypersphere_and_base64(sdk_client: OpenAI):
+    res = sdk_client.embeddings.create(
+        model=EMBED_MODEL,
+        input=["hello world", "hello world", "completely different sentence"],
+        dimensions=512,
+    )
+    assert len(res.data) == 3
+    v0, v1, v2 = [item.embedding for item in res.data]
+    assert len(v0) == 512
+    # Unit L2 norm
+    assert math.sqrt(sum(x * x for x in v0)) == pytest.approx(1.0, abs=1e-6)
+    # Deterministic: identical inputs -> cosine == 1.0
+    assert _cosine(v0, v1) == pytest.approx(1.0, abs=1e-6)
+    # Distinct inputs -> nearly orthogonal in 512-D space
+    assert abs(_cosine(v0, v2)) < 0.25
+    assert res.usage.prompt_tokens > 0
+
+    # Base64 encoding format check
+    res_b64 = sdk_client.embeddings.create(
+        model=EMBED_MODEL,
+        input="hello world",
+        dimensions=64,
+        encoding_format="base64",
+    )
+    raw_bytes = base64.b64decode(res_b64.data[0].embedding)
+    floats = list(struct.unpack("<64f", raw_bytes))
+    assert math.sqrt(sum(x * x for x in floats)) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_openai_sdk_images_step0_diffusion_png(sdk_client: OpenAI):
+    res = sdk_client.images.generate(
+        model=IMAGE_MODEL,
+        prompt="A cyberpunk cat on Mars",
+        size="128x64",
+        n=2,
+        background="transparent",
+        extra_body={"seed": 901},
+    )
+    assert res.data is not None and len(res.data) == 2
+    png0 = base64.b64decode(res.data[0].b64_json)
+    png1 = base64.b64decode(res.data[1].b64_json)
+    assert png0 != png1
+    w, h, color_type, raw = _parse_png_header(png0)
+    assert (w, h, color_type) == (128, 64, 6)  # RGBA
+    assert len(raw) == h * (1 + w * 4)
+
+
+def test_gemini_sdk_embed_and_image_generation(client: TestClient, gemini_client: genai.Client):
+    # Official google-genai SDK embed_content (routes via :batchEmbedContents)
+    emb_res = gemini_client.models.embed_content(
+        model=EMBED_MODEL,
+        contents=["alpha", "alpha", "omega"],
+        config=gtypes.EmbedContentConfig(output_dimensionality=256),
+    )
+    assert emb_res.embeddings is not None and len(emb_res.embeddings) == 3
+    e0, e1, e2 = [e.values for e in emb_res.embeddings]
+    assert len(e0) == 256
+    assert _cosine(e0, e1) == pytest.approx(1.0, abs=1e-6)
+    assert abs(_cosine(e0, e2)) < 0.3
+
+    # Direct REST :embedContent compatibility
+    r_single = client.post(
+        f"/v1beta/models/{EMBED_MODEL}:embedContent",
+        json={"content": {"parts": [{"text": "alpha"}]}, "outputDimensionality": 256},
+    )
+    assert r_single.status_code == 200
+    assert _cosine(r_single.json()["embedding"]["values"], e0) == pytest.approx(1.0, abs=1e-6)
+
+    # Official google-genai SDK image generation via generate_content + response_modalities=["TEXT", "IMAGE"]
+    img_res = gemini_client.models.generate_content(
+        model=IMAGE_MODEL,
+        contents="Draw Step-0 Gaussian noise",
+        config=gtypes.GenerateContentConfig(
+            response_modalities=["TEXT", "IMAGE"],
+            seed=902,
+        ),
+    )
+    parts = img_res.candidates[0].content.parts
+    img_parts = [p for p in parts if p.inline_data is not None]
+    assert len(img_parts) == 1
+    assert img_parts[0].inline_data.mime_type == "image/png"
+    w, h, color_type, raw = _parse_png_header(img_parts[0].inline_data.data)
+    assert (w, h, color_type) == (1024, 1024, 2)  # RGB
+    assert len(raw) == h * (1 + w * 3)
+
+    # REST :predict compatibility (Imagen-style)
+    r_pred = client.post(
+        f"/v1beta/models/{IMAGE_MODEL}:predict",
+        json={"instances": [{"prompt": "noise"}], "parameters": {"sampleCount": 2, "aspectRatio": "16:9"}},
+    )
+    assert r_pred.status_code == 200
+    preds = r_pred.json()["predictions"]
+    assert len(preds) == 2
+    pw, ph, _, _ = _parse_png_header(base64.b64decode(preds[0]["bytesBase64Encoded"]))
+    assert (pw, ph) == (1344, 768)

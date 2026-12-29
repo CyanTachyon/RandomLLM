@@ -16,11 +16,14 @@ from .anthropic_api import (
     is_anthropic_request,
 )
 from .common import (
+    BUILTIN_MODEL_IDS,
     BUILTIN_MODELS,
     BUILTIN_MODEL_MAP,
     DEFAULT_MODEL,
+    EMBED_MODEL,
     FLASH_MODEL,
     FLASH_TPS_MULTIPLIER,
+    IMAGE_MODEL,
     ServerSettings,
     effective_tps,
     resolve_thinking,
@@ -34,10 +37,13 @@ _effective_tps = effective_tps
 _resolve_thinking = resolve_thinking
 
 __all__ = [
+    "BUILTIN_MODEL_IDS",
     "BUILTIN_MODELS",
     "DEFAULT_MODEL",
+    "EMBED_MODEL",
     "FLASH_MODEL",
     "FLASH_TPS_MULTIPLIER",
+    "IMAGE_MODEL",
     "ServerSettings",
     "_effective_tps",
     "_resolve_thinking",
